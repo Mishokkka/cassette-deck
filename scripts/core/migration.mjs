@@ -4,7 +4,7 @@ import { logger } from "./logger.mjs";
 import { getSetting, setSetting } from "./settings.mjs";
 import { AuthorityService } from "./authority.mjs";
 import { normalizeCassette } from "../models/cassette.mjs";
-import { normalizePlaybackRate } from "../models/deck-state.mjs";
+import { normalizePlaybackRate, normalizeTrackPath } from "../models/deck-state.mjs";
 
 const MIGRATION_VERSION = 5;
 let migrationInProgress = false;
@@ -79,12 +79,18 @@ function migrateLibraryValue(raw) {
   };
 }
 
-function migrateDeckStateValue(raw, library) {
+export function migrateDeckStateValue(raw, library) {
   const deck = foundry.utils.mergeObject(deepClone(DEFAULT_DECK_STATE), raw ?? {}, { inplace: false });
   const status = ["idle", "playing", "paused", "stopped"].includes(String(deck.status)) ? String(deck.status) : "idle";
   const cassette = library?.cassettes?.find?.((item) => item.id === deck.cassetteId) ?? null;
   const track = cassette?.tracks?.find?.((item) => item.id === deck.trackId) ?? null;
-  const duration = normalizeDuration(track?.duration) ?? normalizeDuration(deck.duration);
+  const previousPath = normalizeTrackPath(deck.trackPath);
+  const nextPath = normalizeTrackPath(track?.path) ?? previousPath;
+  const pathChanged = Boolean(previousPath && nextPath && previousPath !== nextPath);
+  const duration = pathChanged
+    ? normalizeDuration(track?.duration)
+    : (normalizeDuration(track?.duration) ?? normalizeDuration(deck.duration));
+  const expectedEndAt = pathChanged ? null : normalizeTimestamp(deck.expectedEndAt);
   return {
     ...deck,
     schemaVersion: SCHEMA_VERSIONS.deckState,
@@ -98,13 +104,13 @@ function migrateDeckStateValue(raw, library) {
     status,
     cassetteId: deck.cassetteId ? String(deck.cassetteId) : null,
     trackId: deck.trackId ? String(deck.trackId) : null,
-    trackPath: track?.path ? String(track.path) : (deck.trackPath ? String(deck.trackPath) : null),
+    trackPath: nextPath,
     startedAt: normalizeTimestamp(deck.startedAt),
     pausedAt: normalizeTimestamp(deck.pausedAt),
     offset: Math.max(0, Number(deck.offset ?? 0) || 0),
     playbackRate: normalizePlaybackRate(deck.playbackRate),
     duration,
-    expectedEndAt: normalizeTimestamp(deck.expectedEndAt),
+    expectedEndAt,
     volume: Math.min(1, Math.max(0, Number(deck.volume ?? 0.8) || 0)),
     lidOpen: Boolean(deck.lidOpen)
   };

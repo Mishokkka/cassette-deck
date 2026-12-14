@@ -186,6 +186,12 @@ function assertValidState(next, { cassette, track, current }) {
   return withSnapshot;
 }
 
+let lastAppliedEffectsSnapshot = null;
+
+function appliedEffectsKey(deckState = {}) {
+  return `${Number(deckState.authorityEpoch ?? 0)}:${Number(deckState.playbackSeq ?? 0)}:${deckState.cassetteId ?? ""}:${deckState.trackId ?? ""}`;
+}
+
 async function commitTransport({ current, statePatch = {}, action, cassette = null, track = null, playback = false, commandOptions = {} }) {
   requireAuthority();
   const now = Date.now();
@@ -213,6 +219,15 @@ async function commitTransport({ current, statePatch = {}, action, cassette = nu
   });
   next = { ...next, command };
   await setSetting(SETTINGS.deckState, next);
+  if (playback || commandOptions.forceRefreshEffects) {
+    lastAppliedEffectsSnapshot = {
+      key: appliedEffectsKey(next),
+      effectPreset: command.effectPreset,
+      playbackRate: next.playbackRate,
+      volumeMultiplier: command.volumeMultiplier,
+      nativeEffects: { ...(effects.nativeEffects ?? {}) }
+    };
+  }
   warmTrack(track, action);
   return { ok: true, deckState: next, command };
 }
@@ -429,15 +444,16 @@ async function gmSetVolumeTransport(current, requestedVolume) {
 async function gmPlayTransport({ current, cassette, track, offset = 0, action = "play", clickAction = null, transportDelayMs = 0, shuttleFromOffset = null, shuttleToOffset = null, shuttleSourceTrackId = null, suppressClick = false }) {
   assertPlayableTrack(track);
   const now = Date.now();
+  const delayMs = Math.max(0, Number(transportDelayMs ?? 0) || 0);
   const effects = EffectsService.getPlaybackOptions(cassette.effects ?? {});
   return commitTransport({
     current,
-    statePatch: { status: "playing", cassetteId: cassette.id, trackId: track.id, offset: clampOffset(offset, getKnownDuration(track)), startedAt: now, pausedAt: null, lidOpen: false, playbackRate: effects.playbackRate },
+    statePatch: { status: "playing", cassetteId: cassette.id, trackId: track.id, offset: clampOffset(offset, getKnownDuration(track)), startedAt: now + delayMs, pausedAt: null, lidOpen: false, playbackRate: effects.playbackRate },
     action,
     cassette,
     track,
     playback: true,
-    commandOptions: { offset, clickAction, transportDelayMs, shuttleFromOffset, shuttleToOffset, shuttleSourceTrackId, suppressClick }
+    commandOptions: { offset, clickAction, transportDelayMs: delayMs, shuttleFromOffset, shuttleToOffset, shuttleSourceTrackId, suppressClick }
   });
 }
 
@@ -521,7 +537,8 @@ async function gmReconcileDeckStateWithLibraryNow({ reason = "library-changed" }
   }
   if (!invalidTrack && activePlayback) {
     const effects = EffectsService.getPlaybackOptions(cassette.effects);
-    const previous = current.command;
+    const snapshotKey = appliedEffectsKey(current);
+    const previous = lastAppliedEffectsSnapshot?.key === snapshotKey ? lastAppliedEffectsSnapshot : current.command;
     const changed = previous?.effectPreset !== effects.preset || current.playbackRate !== effects.playbackRate
       || previous?.volumeMultiplier !== effects.volumeMultiplier
       || Object.entries(effects.nativeEffects).some(([key, value]) => previous?.nativeEffects?.[key] !== value);

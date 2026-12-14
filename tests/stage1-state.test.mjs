@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { HOOKS, SETTINGS } from "../scripts/core/constants.mjs";
+import { migrateDeckStateValue } from "../scripts/core/migration.mjs";
 import { registerSettings } from "../scripts/core/settings.mjs";
 import { EffectsService } from "../scripts/services/effects-service.mjs";
 import { normalizeTrack } from "../scripts/models/cassette.mjs";
@@ -164,5 +165,110 @@ test("effectsEnabled and fadeMs register as restricted world settings with hooks
     game.settings.register = prevRegister;
     game.settings.registerMenu = prevRegisterMenu;
     EffectsService.invalidateSfxCache = prevInvalidate;
+  }
+});
+
+test("migration clears stale duration and expectedEndAt when trackPath changes", () => {
+  const switched = migrateDeckStateValue({
+    cassetteId: "tape",
+    trackId: "two",
+    trackPath: "short.mp3",
+    duration: 5,
+    expectedEndAt: Date.now() + 5000,
+    status: "playing"
+  }, values.library);
+  assert.equal(switched.trackPath, "long.mp3");
+  assert.equal(switched.duration, null);
+  assert.equal(switched.expectedEndAt, null);
+
+  const unchanged = migrateDeckStateValue({
+    cassetteId: "tape",
+    trackId: "two",
+    trackPath: "long.mp3",
+    duration: 42,
+    expectedEndAt: 9999999999999,
+    status: "playing"
+  }, values.library);
+  assert.equal(unchanged.duration, 42);
+  assert.equal(unchanged.expectedEndAt, 9999999999999);
+});
+
+test("library lowpass edit reconciles even after an intervening volume command", async () => {
+  const prevLibrary = structuredClone(values.library);
+  values.effectsEnabled = true;
+  values.library = {
+    revision: 1,
+    cassettes: [{
+      id: "tape",
+      effects: { preset: "old-tape", playbackRate: 0.8, lowpass: 1800 },
+      tracks: [{ id: "one", path: "short.mp3", duration: 30 }]
+    }]
+  };
+  values.deckState = { ...playing(), status: "stopped", lidOpen: false, offset: 0, startedAt: null };
+  try {
+    await gmHandleTransportRequest({ requesterId: gm.id, action: "play", cassetteId: "tape", trackId: "one" });
+    values.library.cassettes[0].effects.lowpass = 900;
+    await gmHandleTransportRequest({ requesterId: gm.id, action: "volume", volume: 0.5 });
+    const reconciled = await gmReconcileDeckStateWithLibrary({ reason: "library-changed" });
+    assert.notEqual(reconciled.ignored, true);
+    assert.equal(reconciled.command.forceRefreshEffects, true);
+    assert.equal(reconciled.command.nativeEffects.lowpass, 900);
+  } finally {
+    values.library = prevLibrary;
+    values.effectsEnabled = true;
+  }
+});
+
+test("shuttle seek anchors future startedAt so reconciliation preserves remaining delay", async () => {
+  values.effectsEnabled = true;
+  values.deckState = playing();
+  try {
+    const before = Date.now();
+    const sought = await gmHandleTransportRequest({ requesterId: gm.id, action: "seekForward" });
+    assert.equal(sought.command.transportDelayMs, 500);
+    assert.ok(sought.deckState.startedAt >= before + 500);
+    values.effectsEnabled = false;
+    const reconciled = await gmReconcileDeckStateWithLibrary({ reason: "effects-setting-changed" });
+    assert.equal(reconciled.deckState.startedAt, sought.deckState.startedAt);
+  } finally {
+    values.effectsEnabled = true;
+  }
+});
+
+test("refreshAuthority preserves cached-duration timer while world expectedEndAt is null", async () => {
+  PreloadService.clear();
+  values.deckState = { ...playing(), duration: null, expectedEndAt: null, authorityHeartbeatAt: Date.now() };
+  SyncService.start();
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    PreloadService.recordDuration("short.mp3", 10);
+    SyncService.handleTrackDurationKnown({ path: "short.mp3", duration: 10 });
+    assert.equal(SyncService.getStatus().scheduledEnd.expectedEndAt, values.deckState.startedAt + 12500);
+
+    values.deckState.authorityHeartbeatAt = Date.now();
+    SyncService.refreshAuthority({ reason: "user-activity" });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(SyncService.getStatus().endTimerActive, true);
+    assert.equal(SyncService.getStatus().scheduledEnd.expectedEndAt, values.deckState.startedAt + 12500);
+  } finally {
+    SyncService.stop();
+    PreloadService.clear();
+  }
+});
+
+test("handleTrackDurationKnown reschedules back to world duration after intermediate short value", async () => {
+  PreloadService.clear();
+  const base = playing();
+  values.deckState = { ...base, duration: 100, expectedEndAt: base.startedAt + 125000 };
+  SyncService.start();
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    SyncService.handleTrackDurationKnown({ path: "short.mp3", duration: 40 });
+    assert.equal(SyncService.getStatus().scheduledEnd.expectedEndAt, values.deckState.startedAt + 50000);
+    SyncService.handleTrackDurationKnown({ path: "short.mp3", duration: 100 });
+    assert.equal(SyncService.getStatus().scheduledEnd.expectedEndAt, values.deckState.startedAt + 125000);
+  } finally {
+    SyncService.stop();
+    PreloadService.clear();
   }
 });

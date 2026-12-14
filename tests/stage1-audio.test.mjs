@@ -51,7 +51,17 @@ class Context {
   media = [];
   starts = 0;
   node() {
-    return { context: this, connect(target) { this.target = target; return target; }, disconnect() {} };
+    const targets = [];
+    return {
+      context: this,
+      targets,
+      connect(target) {
+        this.target = target;
+        targets.push(target);
+        return target;
+      },
+      disconnect() {}
+    };
   }
   createGain() {
     const node = { ...this.node(), gain: new Param() };
@@ -62,7 +72,8 @@ class Context {
     assert.equal(this.gains[1].target.target, this.destination);
     assert.ok(!this.media.includes(element));
     this.media.push(element);
-    return this.node();
+    this.source = this.node();
+    return this.source;
   }
   createWaveShaper() {
     this.shaper = { ...this.node(), curve: null, oversample: "none" };
@@ -105,11 +116,15 @@ test("attached DSP precedes play, dry bypass resumes and closed contexts replace
   startPlayback = () => assert.equal(handle.outputState, "attached-dsp");
   await handle.play({ volume: 0.4, nativeEffects: profile });
   startPlayback = () => Promise.resolve();
-  const [master, dry, wet] = context.gains.map(node => node.gain);
+  const [masterNode, dryNode, wetNode] = context.gains;
+  const [master, dry, wet] = [masterNode.gain, dryNode.gain, wetNode.gain];
   assert.deepEqual([handle.audio.volume, master.value, dry.value, wet.value], [1, 0.4, 0, 1]);
   await handle.refreshEffects({ nativeEffects: null });
   assert.equal(handle.outputState, "attached-dry");
   assert.deepEqual([dry.value, wet.value, context.compressor.threshold.value, context.compressor.ratio.value], [1, 0, 0, 1]);
+  assert.ok(context.source.targets.includes(dryNode));
+  assert.ok(dryNode.targets.includes(masterNode));
+  assert.ok(masterNode.targets.includes(context.destination));
   context.state = "suspended";
   await handle.play({ volume: 0.3 });
   assert.equal(context.state, "running");
@@ -354,4 +369,87 @@ test("refreshPersonalVolume preserves active cassette volumeMultiplier across cl
   const result = AudioEngine.refreshPersonalVolume();
   assert.equal(result.volume, 0.2);
   await AudioEngine.unload();
+});
+
+test("stale autoplay recovery settlement never clears newer attempt flag", async () => {
+  settings.deckState = { ...command, seq: 40, playbackSeq: 40, trackPath: command.path };
+  startPlayback = () => Promise.reject(blocked);
+  await AudioEngine.applyTransportCommand({ ...command, seq: 40, playbackSeq: 40 });
+  let releaseA;
+  startPlayback = () => new Promise(resolve => { releaseA = resolve; });
+  listeners.get("touchstart")({ isTrusted: true });
+  assert.equal(typeof releaseA, "function");
+
+  await AudioEngine.applyTransportCommand({ ...command, seq: 41, playbackSeq: 40, action: "stop", status: "stopped" });
+  settings.deckState = { ...command, seq: 42, playbackSeq: 42, trackPath: command.path };
+  startPlayback = () => Promise.reject(blocked);
+  await AudioEngine.applyTransportCommand({ ...command, seq: 42, playbackSeq: 42 });
+
+  let callsB = 0;
+  let releaseB;
+  startPlayback = () => {
+    callsB++;
+    return new Promise(resolve => { releaseB = resolve; });
+  };
+  listeners.get("pointerdown")({ isTrusted: true });
+  assert.equal(callsB, 1);
+
+  releaseA();
+  await tick();
+  listeners.get("touchstart")({ isTrusted: true });
+  assert.equal(callsB, 1);
+
+  releaseB();
+  await tick();
+  assert.equal(listeners.size, 0);
+  await AudioEngine.unload();
+});
+
+test("sync refresh preserves volume changes received while awaiting", async () => {
+  await AudioEngine.applyTransportCommand({
+    ...command, seq: 50, playbackSeq: 50, volume: 0.8, volumeMultiplier: 1, nativeEffects: null
+  });
+  const context = getSharedAudioContext();
+  context.state = "suspended";
+  let releaseResume;
+  context.resume = () => new Promise(resolve => {
+    releaseResume = () => { context.state = "running"; resolve(); };
+  });
+
+  const syncPromise = AudioEngine.applyTransportCommand({
+    ...command, action: "sync", seq: 51, playbackSeq: 50, volume: 0.8, volumeMultiplier: 1,
+    forceRefreshEffects: true, nativeEffects: profile, offset: 0, issuedAt: Date.now()
+  });
+  await tick();
+  await AudioEngine.applyTransportCommand({
+    action: "volume", seq: 52, playbackSeq: 50, volume: 0.2, volumeMultiplier: 1, clickSfx: false
+  });
+  assert.equal(AudioEngine.getRuntimeState().volume, 0.2);
+
+  releaseResume();
+  await syncPromise;
+  assert.equal(AudioEngine.getRuntimeState().volume, 0.2);
+  await AudioEngine.unload();
+});
+
+test("stale refreshEffects waiting on resume never re-enables disabled DSP", async () => {
+  const handle = new NativeAudioHandle("dsp-race.mp3");
+  await handle.play({ playbackRate: 1, nativeEffects: null });
+  const context = getSharedAudioContext();
+  context.state = "suspended";
+  let releaseResume;
+  context.resume = () => new Promise(resolve => {
+    releaseResume = () => { context.state = "running"; resolve(); };
+  });
+
+  const staleRefresh = handle.refreshEffects({ playbackRate: 0.8, nativeEffects: profile });
+  await handle.refreshEffects({ playbackRate: 1, nativeEffects: null });
+  releaseResume();
+  await staleRefresh;
+
+  assert.equal(handle.effectsState.enabled, false);
+  assert.equal(handle.audio.playbackRate, 1);
+  assert.notEqual(handle.outputState, "attached-dsp");
+  handle.destroy();
+  await closeSharedAudioContext();
 });

@@ -50,16 +50,29 @@ export class SyncService {
 
     void ensureAuthorityState({ reason }).then((result) => {
       if (!this.#started || !AuthorityService.isLocalAuthority) return null;
-      this.#scheduleNaturalEnd(result?.deckState ?? getDeckState());
+      this.#scheduleNaturalEndWithCache(result?.deckState ?? getDeckState());
       if (result?.command) return CassetteSocket.broadcastTransportCommand(result.command);
       return null;
     }).catch((error) => logger.warn("Authority claim failed.", error));
-    this.#scheduleNaturalEnd(getDeckState());
+    this.#scheduleNaturalEndWithCache(getDeckState());
     this.#startGmPulse();
   }
 
   static handleDeckStateChanged(deckState = {}) {
     if (!this.#started || !AuthorityService.isLocalAuthority) return;
+    this.#scheduleNaturalEndWithCache(deckState);
+  }
+
+  static handleTrackDurationKnown({ path, duration }) {
+    duration = normalizeDuration(duration);
+    if (!this.#started || !duration || !path || !AuthorityService.isLocalAuthority) return;
+    const state = getDeckState();
+    if (state.status !== "playing" || normalizeTrackPath(state.trackPath) !== normalizeTrackPath(path)) return;
+    PreloadService.recordDuration(state.trackPath, duration);
+    this.#scheduleNaturalEnd({ ...state, duration, expectedEndAt: computeEnd(state, duration) });
+  }
+
+  static #scheduleNaturalEndWithCache(deckState = {}) {
     if (deckState.status === "playing") {
       const cachedDuration = PreloadService.getCachedDuration(deckState.trackPath);
       const stateDuration = normalizeDuration(deckState.duration);
@@ -69,16 +82,6 @@ export class SyncService {
       }
     }
     this.#scheduleNaturalEnd(deckState);
-  }
-
-  static handleTrackDurationKnown({ path, duration }) {
-    duration = normalizeDuration(duration);
-    if (!this.#started || !duration || !path || !AuthorityService.isLocalAuthority) return;
-    const state = getDeckState();
-    if (state.status !== "playing" || normalizeTrackPath(state.trackPath) !== normalizeTrackPath(path)) return;
-    if (normalizeTimestamp(state.expectedEndAt) !== null && normalizeDuration(state.duration) && Math.abs(state.duration - duration) <= 0.5) return;
-    PreloadService.recordDuration(state.trackPath, duration);
-    this.#scheduleNaturalEnd({ ...state, duration, expectedEndAt: computeEnd(state, duration) });
   }
 
   static getStatus() {

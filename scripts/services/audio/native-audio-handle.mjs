@@ -298,16 +298,18 @@ export class NativeAudioHandle {
 
   async refreshEffects({ playbackRate = this.#basePlaybackRate, nativeEffects = null } = {}) {
     if (!this.playing || this.#destroyed) return;
+    const generation = ++this.#effectsGeneration;
+    const playToken = this.#playToken;
     if (nativeEffects?.enabled && !this.#sourceNode) {
       const context = getSharedAudioContext();
       if (context && context.state !== "running") {
         await waitWithTimeout(resumeSharedAudioContextSync().catch(() => {}), 80);
-        if (!this.playing || this.#destroyed) return;
+        if (!this.playing || this.#destroyed || generation !== this.#effectsGeneration || playToken !== this.#playToken) return;
       }
     }
     this.#basePlaybackRate = playbackRate;
     this.#configureNativeEffects(nativeEffects, playbackRate);
-    if (!this.playing || this.#destroyed) return;
+    if (!this.playing || this.#destroyed || playToken !== this.#playToken) return;
     this.#startDynamicEffects(nativeEffects, playbackRate);
   }
 

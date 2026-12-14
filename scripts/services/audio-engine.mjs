@@ -18,6 +18,7 @@ function isAutoplayError(error) {
 class CassetteAudioEngine {
   #autoplayBlocked = false;
   #recovering = false;
+  #recoverySeq = 0;
   #lastAutoplayNotice = -Infinity;
 
   #blockAutoplay() {
@@ -32,6 +33,7 @@ class CassetteAudioEngine {
 
   #clearRecovery() {
     this.#recovering = false;
+    this.#recoverySeq += 1;
     if (!this.#autoplayBlocked) return;
     this.#autoplayBlocked = false;
     for (const type of activationEvents) window.removeEventListener(type, this.#recover, { capture: true });
@@ -52,6 +54,7 @@ class CassetteAudioEngine {
     if (!activeIntent) return;
     void resumeSharedAudioContextSync().catch(error => logger.log("Audio unlock failed.", error));
     this.#recovering = true;
+    const recoverySeq = ++this.#recoverySeq;
     const epoch = ++this.#commandEpoch;
     const isCurrent = () => epoch === this.#commandEpoch;
     const offset = clampOffset(estimateOffset(state), state.duration ?? activeIntent.duration);
@@ -62,7 +65,7 @@ class CassetteAudioEngine {
         this.#lastError = error.message;
         this.#notifyAudioError(error.message);
       }).finally(() => {
-        this.#recovering = false;
+        if (this.#recoverySeq === recoverySeq) this.#recovering = false;
         if (isCurrent()) Hooks.callAll(HOOKS.audioRuntimeChanged, this.getRuntimeState());
       });
   };
@@ -385,8 +388,8 @@ class CassetteAudioEngine {
         nativeEffects: command.nativeEffects ?? null
       });
       if (!isCurrent()) return { ok: true, ignored: true };
-      this.#desiredVolume = this.#normalizeOutputVolume(command.volume ?? 0.8, command.volumeMultiplier ?? 1);
-      this.#handle.setVolume(this.#desiredVolume);
+      const targetVolume = this.#desiredVolume ?? this.#normalizeOutputVolume(command.volume ?? 0.8, command.volumeMultiplier ?? 1);
+      this.#handle.setVolume(targetVolume);
     }
 
     if (Math.abs(drift) > 0.75) {
