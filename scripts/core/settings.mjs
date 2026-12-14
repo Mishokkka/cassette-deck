@@ -1,3 +1,4 @@
+import { EffectsService } from "../services/effects-service.mjs";
 import {
   DEFAULT_DECK_STATE,
   DEFAULT_LIBRARY,
@@ -79,9 +80,11 @@ export function registerSettings() {
 
 
   game.settings.register(MODULE_ID, SETTINGS.effectsEnabled, {
+    onChange: () => Hooks.callAll(HOOKS.effectsEnabledChanged),
     name: "Cassette Deck: эффекты кассет",
     hint: "Включает Web Audio-цепочку для пресетов старой и поврежденной пленки. Clean preset остается без обработки.",
-    scope: "client",
+    scope: "world",
+    restricted: true,
     config: true,
     type: Boolean,
     default: true
@@ -98,6 +101,7 @@ export function registerSettings() {
   });
 
   game.settings.register(MODULE_ID, SETTINGS.transportSfx, {
+    onChange: () => EffectsService.invalidateSfxCache(),
     name: "Cassette Deck: звуки кнопок плеера",
     scope: "world",
     config: false,
@@ -118,7 +122,8 @@ export function registerSettings() {
   game.settings.register(MODULE_ID, SETTINGS.fadeMs, {
     name: "Cassette Deck: fade in/out",
     hint: "Длительность мягкого входа и выхода звука в миллисекундах.",
-    scope: "client",
+    scope: "world",
+    restricted: true,
     config: true,
     type: Number,
     default: 160,

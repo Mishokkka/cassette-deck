@@ -509,6 +509,7 @@ class CassetteSocketService {
       shuttleFromOffset: null,
       shuttleToOffset: null,
       shuttleSourceTrackId: null,
+      forceRefreshEffects: false,
       syncReason: String(pulse.reason || "pulse")
     };
 

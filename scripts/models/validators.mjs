@@ -1,41 +1,34 @@
 const SAFE_AUDIO_EXTENSIONS = new Set(["ogg", "oga", "mp3", "wav", "flac", "webm", "m4a", "aac"]);
 
-export function canonicalizeLocalPath(path) {
+function inspectLocalPath(path) {
   if (typeof path !== "string") return null;
-  let value = path.trim();
-  if (!value || value.includes("\0")) return null;
-
+  const raw = path.split(/[?#]/, 1)[0].trim();
+  if (!raw) return null;
+  let decoded;
   try {
-    value = decodeURIComponent(value);
-  } catch (_error) {
+    decoded = raw.replace(/(?:%[0-9a-fA-F]{2})+/g, decodeURIComponent).replace(/\\/g, "/");
+  } catch {
     return null;
   }
+  if (/[\x00-\x1f\x7f]/.test(decoded)) return null;
+  const leading = decoded.trimStart();
+  if (leading.startsWith("//") || /^[a-z][a-z0-9+.-]*:/i.test(leading.replace(/^\/+/, "").trimStart())) return null;
+  const segments = decoded.split("/").filter(Boolean);
+  if (!segments.length || segments.some(segment => segment === "." || segment === ".." || /^[a-z]:$/i.test(segment))) return null;
+  const canonical = raw.replace(/\\/g, "/").split("/").filter(Boolean).join("/");
+  return { canonical, audio: SAFE_AUDIO_EXTENSIONS.has(/\.([^./]+)$/.exec(decoded)?.[1].toLowerCase()) };
+}
 
-  value = value.replace(/\\/g, "/");
-  // Reject protocol-relative and UNC-style paths before stripping leading slashes.
-  if (value.startsWith("//")) return null;
-  value = value.replace(/^\/+/, "").replace(/\/{2,}/g, "/");
-  if (/^[a-z][a-z0-9+.-]*:/i.test(value)) return null;
-
-  const clean = value.split("?")[0].split("#")[0];
-  const segments = clean.split("/").filter(Boolean);
-  if (!segments.length || segments.some((segment) => segment === "." || segment === "..")) return null;
-  if (/^[a-z]:$/i.test(segments[0])) return null;
-  return segments.join("/");
+export function canonicalizeLocalPath(path) {
+  return inspectLocalPath(path)?.canonical ?? null;
 }
 
 export function isSafeAudioPath(path, { allowRemote = false } = {}) {
-  if (typeof path !== "string" || !path.trim()) return false;
-  const normalized = path.trim();
-  if (/^https?:\/\//i.test(normalized)) return Boolean(allowRemote);
-
-  const canonical = canonicalizeLocalPath(normalized);
-  if (!canonical) return false;
-  const extension = canonical.split(".").pop()?.toLowerCase();
-  return SAFE_AUDIO_EXTENSIONS.has(extension);
+  if (typeof path === "string" && /^https?:\/\//i.test(path.trim())) return Boolean(allowRemote);
+  return inspectLocalPath(path)?.audio ?? false;
 }
 
 export function normalizeAudioPath(path) {
-  const canonical = canonicalizeLocalPath(path);
-  return canonical && isSafeAudioPath(canonical) ? canonical : "";
+  const inspected = inspectLocalPath(path);
+  return inspected?.audio ? inspected.canonical : "";
 }

@@ -9,6 +9,11 @@ export function normalizeDuration(value) {
   return Number.isFinite(number) && number > 0 ? number : null;
 }
 
+export function normalizeTimestamp(value) {
+  const timestamp = resolveMaybeNumber(value);
+  return timestamp > 0 ? timestamp : null;
+}
+
 export function resolveMaybeNumber(value, fallback = null) {
   if (value === null || value === undefined || value === "") return fallback;
   const number = Number(value);
@@ -20,10 +25,11 @@ export function resolveFoundryAssetPath(path) {
   if (!value) return value;
   if (/^https?:\/\//i.test(value)) return value;
 
+  const escaped = value.replace(/%(?![0-9a-fA-F]{2})/g, "%25");
   try {
-    return foundry.utils.getRoute(value);
+    return foundry.utils.getRoute(escaped);
   } catch (_error) {
-    return value;
+    return escaped;
   }
 }
 

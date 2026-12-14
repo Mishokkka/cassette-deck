@@ -2,7 +2,7 @@ import { DEFAULT_LIBRARY, SCHEMA_VERSIONS, SETTINGS } from "../core/constants.mj
 import { getSetting, setSetting } from "../core/settings.mjs";
 import { createEmptyCassette, normalizeCassette } from "../models/cassette.mjs";
 import { isSafeAudioPath } from "../models/validators.mjs";
-import { codedError } from "../core/utils.mjs";
+import { codedError, normalizeDuration } from "../core/utils.mjs";
 import { AuthorityService } from "../core/authority.mjs";
 
 
@@ -297,7 +297,7 @@ export async function repairLibrary({ clearUnsafePaths = true, dedupeIds = true,
       if (clearUnsafePaths && track.path && !isSafeAudioPath(track.path, { allowRemote: false })) {
         fixes.push({ type: "audio-path-cleared", cassetteId: cassette.id, trackId: track.id, oldPath: track.path }); track.path = ""; track.duration = null;
       }
-      if (!Number.isFinite(Number(track.duration)) || Number(track.duration) < 0) track.duration = null;
+      if (normalizeDuration(track.duration) === null) track.duration = null;
       if (!track.title) { track.title = `Дорожка ${trackIndex + 1}`; fixes.push({ type: "track-title-filled", cassetteId: cassette.id, trackId: track.id }); }
     }
     if (!cassette.title) { cassette.title = `Кассета ${cassetteIndex + 1}`; fixes.push({ type: "cassette-title-filled", cassetteId: cassette.id }); }

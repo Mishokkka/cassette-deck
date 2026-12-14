@@ -15,12 +15,14 @@ import {
   nextRevision,
   nextSequence,
   normalizePlaybackRate,
+  normalizeTrackPath,
+  snapshotPlayback,
   shouldAcceptNaturalEnd,
   validateDeckStateInvariants,
   withTrackSnapshot
 } from "../models/deck-state.mjs";
 import { isSafeAudioPath } from "../models/validators.mjs";
-import { codedError } from "../core/utils.mjs";
+import { codedError, normalizeDuration } from "../core/utils.mjs";
 
 const SEEK_STEP_SECONDS = 10;
 const SHUTTLE_DELAY_MS = 500;
@@ -82,10 +84,7 @@ function getNextTrack(cassette, trackId) {
 }
 
 function getKnownDuration(track) {
-  const own = Number(track?.duration);
-  if (Number.isFinite(own) && own > 0) return own;
-  const cached = PreloadService.getCachedDuration?.(track?.path);
-  return Number.isFinite(Number(cached)) && Number(cached) > 0 ? Number(cached) : null;
+  return PreloadService.getCachedDuration(track?.path) ?? normalizeDuration(track?.duration);
 }
 
 function isPlayableTrack(track) {
@@ -137,6 +136,7 @@ function buildClientCommand({
   shuttleFromOffset = null,
   shuttleToOffset = null,
   shuttleSourceTrackId = null,
+  forceRefreshEffects = false,
   syncReason = null
 }) {
   const effects = EffectsService.getPlaybackOptions(cassette?.effects ?? {});
@@ -172,21 +172,34 @@ function buildClientCommand({
     shuttleFromOffset: Number.isFinite(Number(shuttleFromOffset)) ? Number(shuttleFromOffset) : null,
     shuttleToOffset: Number.isFinite(Number(shuttleToOffset)) ? Number(shuttleToOffset) : null,
     shuttleSourceTrackId: shuttleSourceTrackId ? String(shuttleSourceTrackId) : null,
+    forceRefreshEffects,
     syncReason
   };
 }
 
-function assertValidState(next, { cassette = null, track = null } = {}) {
-  const withSnapshot = withTrackSnapshot(next, track);
+function assertValidState(next, { cassette, track, current }) {
+  const preserveDuration = current.cassetteId === next.cassetteId && current.trackId === next.trackId
+    && normalizeTrackPath(current.trackPath) === normalizeTrackPath(track?.path);
+  const withSnapshot = withTrackSnapshot(preserveDuration ? next : { ...next, duration: null, expectedEndAt: null }, track, { preserveDuration });
   const result = validateDeckStateInvariants(withSnapshot, { cassette, track });
   if (!result.ok) throw codedError(`Invalid deck state: ${result.issues.join("; ")}.`, "BAD_STATE");
   return withSnapshot;
+}
+
+let lastAppliedEffectsSnapshot = null;
+
+function appliedEffectsKey(deckState = {}) {
+  return `${Number(deckState.authorityEpoch ?? 0)}:${Number(deckState.playbackSeq ?? 0)}:${deckState.cassetteId ?? ""}:${deckState.trackId ?? ""}`;
 }
 
 async function commitTransport({ current, statePatch = {}, action, cassette = null, track = null, playback = false, commandOptions = {} }) {
   requireAuthority();
   const now = Date.now();
   const effects = EffectsService.getPlaybackOptions(cassette?.effects ?? {});
+  const keepActiveMedia = !playback && isActivePlaybackStatus(current.status) && Boolean(current.trackPath) && hasTrackPathChanged(current, track);
+  const mediaTrack = keepActiveMedia
+    ? { ...(track ?? {}), id: track?.id ?? current.trackId, path: current.trackPath, duration: current.duration }
+    : track;
   let next = assertValidState({
     ...current,
     ...statePatch,
@@ -196,21 +209,30 @@ async function commitTransport({ current, statePatch = {}, action, cassette = nu
     schemaVersion: current.schemaVersion,
     playbackRate: normalizePlaybackRate(statePatch.playbackRate ?? current.playbackRate ?? effects.playbackRate),
     command: null
-  }, { cassette, track });
+  }, { cassette, track: mediaTrack, current });
 
-  next.duration = getKnownDuration(track) ?? next.duration ?? null;
+  next.duration = getKnownDuration(mediaTrack) ?? next.duration ?? null;
   next.expectedEndAt = expectedEndAt(next, next.duration, now);
   const command = buildClientCommand({
     deckState: next,
     action,
     cassette,
-    track,
+    track: mediaTrack,
     offset: commandOptions.offset ?? next.offset ?? 0,
     ...commandOptions
   });
   next = { ...next, command };
   await setSetting(SETTINGS.deckState, next);
-  warmTrack(track, action);
+  if (playback || commandOptions.forceRefreshEffects) {
+    lastAppliedEffectsSnapshot = {
+      key: appliedEffectsKey(next),
+      effectPreset: command.effectPreset,
+      playbackRate: next.playbackRate,
+      volumeMultiplier: command.volumeMultiplier,
+      nativeEffects: { ...(effects.nativeEffects ?? {}) }
+    };
+  }
+  warmTrack(mediaTrack, action);
   return { ok: true, deckState: next, command };
 }
 
@@ -221,7 +243,39 @@ function warmTrack(track, reason = "transport") {
   });
 }
 
-export async function ensureAuthorityState({ reason = "authority-heartbeat", force = false } = {}) {
+let deckCommandQueue = Promise.resolve();
+
+function enqueueDeckMutation(task) {
+  const result = deckCommandQueue.then(task);
+  deckCommandQueue = result.catch(() => {});
+  return result;
+}
+
+export function ensureAuthorityState(options) {
+  return enqueueDeckMutation(() => claimAuthorityState(options));
+}
+
+export function gmSelectCassette(options) {
+  return enqueueDeckMutation(() => gmSelectCassetteNow(options));
+}
+
+export function gmHandleTransportRequest(options) {
+  return enqueueDeckMutation(() => gmHandleTransportRequestNow(options));
+}
+
+export function gmHandleNaturalEnd(options) {
+  return enqueueDeckMutation(() => gmHandleNaturalEndNow(options));
+}
+
+export function gmReconcileDeckStateWithLibrary(options) {
+  return enqueueDeckMutation(() => gmReconcileDeckStateWithLibraryNow(options));
+}
+
+export function gmCommitSync(options) {
+  return enqueueDeckMutation(() => gmCommitSyncNow(options));
+}
+
+async function claimAuthorityState({ reason = "authority-heartbeat", force = false } = {}) {
   requireAuthority();
   const current = readDeckState();
   const authorityChanged = current.authorityUserId !== AuthorityService.authorityUserId;
@@ -241,7 +295,7 @@ export async function ensureAuthorityState({ reason = "authority-heartbeat", for
   });
 }
 
-export async function gmSelectCassette({ requesterId, cassetteId, trackId = null } = {}) {
+async function gmSelectCassetteNow({ requesterId, cassetteId, trackId = null } = {}) {
   requireAuthority();
   const requester = requireRequester(requesterId);
   if (!requester.isGM && !canUseControl("browseUnlocked", requester)) throw codedError("This user cannot browse unlocked cassettes.", "PERMISSION_DENIED");
@@ -274,7 +328,7 @@ export async function gmSelectCassette({ requesterId, cassetteId, trackId = null
   });
 }
 
-export async function gmHandleTransportRequest(payload = {}) {
+async function gmHandleTransportRequestNow(payload = {}) {
   requireAuthority();
   const requester = requireRequester(payload.requesterId);
   const action = String(payload.action || "");
@@ -394,15 +448,16 @@ async function gmSetVolumeTransport(current, requestedVolume) {
 async function gmPlayTransport({ current, cassette, track, offset = 0, action = "play", clickAction = null, transportDelayMs = 0, shuttleFromOffset = null, shuttleToOffset = null, shuttleSourceTrackId = null, suppressClick = false }) {
   assertPlayableTrack(track);
   const now = Date.now();
+  const delayMs = Math.max(0, Number(transportDelayMs ?? 0) || 0);
   const effects = EffectsService.getPlaybackOptions(cassette.effects ?? {});
   return commitTransport({
     current,
-    statePatch: { status: "playing", cassetteId: cassette.id, trackId: track.id, offset: clampOffset(offset, getKnownDuration(track)), startedAt: now, pausedAt: null, lidOpen: false, playbackRate: effects.playbackRate },
+    statePatch: { status: "playing", cassetteId: cassette.id, trackId: track.id, offset: clampOffset(offset, getKnownDuration(track)), startedAt: now + delayMs, pausedAt: null, lidOpen: false, playbackRate: effects.playbackRate },
     action,
     cassette,
     track,
     playback: true,
-    commandOptions: { offset, clickAction, transportDelayMs, shuttleFromOffset, shuttleToOffset, shuttleSourceTrackId, suppressClick }
+    commandOptions: { offset, clickAction, transportDelayMs: delayMs, shuttleFromOffset, shuttleToOffset, shuttleSourceTrackId, suppressClick }
   });
 }
 
@@ -456,10 +511,11 @@ async function gmEjectTransport(current) {
   return commitTransport({ current, statePatch: { status: "idle", cassetteId: null, trackId: null, trackPath: null, duration: null, offset: 0, startedAt: null, pausedAt: null, lidOpen: true, expectedEndAt: null }, action: "eject", cassette: null, track: null, playback: true, commandOptions: { offset: 0 } });
 }
 
-export async function gmHandleNaturalEnd(payload = {}) {
+async function gmHandleNaturalEndNow(payload = {}) {
   requireAuthority();
   const current = readDeckState();
-  const acceptance = shouldAcceptNaturalEnd(payload, current, Date.now(), payload.authoritativeTimer ? 1750 : 1000);
+  const duration = PreloadService.getCachedDuration(current.trackPath) ?? current.duration;
+  const acceptance = shouldAcceptNaturalEnd(payload, { ...current, duration }, Date.now(), payload.authoritativeTimer ? 1750 : 1000);
   if (!acceptance.ok) return { ok: true, ignored: true, reason: acceptance.reason };
   const cassette = current.cassetteId ? getCassetteById(current.cassetteId) : null;
   const nextTrack = getNextTrack(cassette, current.trackId);
@@ -467,7 +523,7 @@ export async function gmHandleNaturalEnd(payload = {}) {
   return gmStopTransport(current);
 }
 
-export async function gmReconcileDeckStateWithLibrary({ reason = "library-changed" } = {}) {
+async function gmReconcileDeckStateWithLibraryNow({ reason = "library-changed" } = {}) {
   requireAuthority();
   const current = readDeckState();
   if (!current.cassetteId) return { ok: true, ignored: true, reason: "no selected cassette" };
@@ -483,17 +539,35 @@ export async function gmReconcileDeckStateWithLibrary({ reason = "library-change
   if (!invalidTrack && pathChanged) {
     return commitTransport({ current, statePatch: {}, action: current.status === "stopped" ? "stop" : "select", cassette, track, playback: false, commandOptions: { offset: estimateOffset(current), suppressClick: true } });
   }
+  if (!invalidTrack && activePlayback) {
+    const effects = EffectsService.getPlaybackOptions(cassette.effects);
+    const snapshotKey = appliedEffectsKey(current);
+    const previous = lastAppliedEffectsSnapshot?.key === snapshotKey ? lastAppliedEffectsSnapshot : current.command;
+    const changed = previous?.effectPreset !== effects.preset || current.playbackRate !== effects.playbackRate
+      || previous?.volumeMultiplier !== effects.volumeMultiplier
+      || Object.entries(effects.nativeEffects).some(([key, value]) => previous?.nativeEffects?.[key] !== value);
+    if (changed) {
+      const now = Date.now();
+      const snapshot = snapshotPlayback(current, now);
+      const startedAt = current.startedAt > now ? current.startedAt : snapshot.startedAt;
+      return commitTransport({
+        current, action: "sync", cassette, track,
+        statePatch: { offset: snapshot.offset, startedAt, playbackRate: effects.playbackRate },
+        commandOptions: { offset: snapshot.offset, syncReason: reason, suppressClick: true, forceRefreshEffects: true }
+      });
+    }
+  }
   if (!invalidTrack) return { ok: true, ignored: true, reason: "selection is still valid" };
   if (activePlayback) return { ...(await gmStopTransport(current)), reason };
   const fallbackTrack = cassette.tracks?.[0] ?? null;
   return commitTransport({ current, statePatch: { status: "idle", cassetteId: cassette.id, trackId: fallbackTrack?.id ?? null, offset: 0, startedAt: null, pausedAt: null }, action: "select", cassette, track: fallbackTrack, playback: true, commandOptions: { offset: 0, suppressClick: true } });
 }
 
-export async function gmCommitSync({ requesterId = null, reason = "manual" } = {}) {
+async function gmCommitSyncNow({ requesterId = null, reason = "manual" } = {}) {
   requireAuthority();
   const requester = requesterId ? requireRequester(requesterId) : game.user;
   if (!requester.isGM && !canOpenWidget(requester)) throw codedError("This user cannot open the cassette deck widget.", "PERMISSION_DENIED");
-  return ensureAuthorityState({ reason, force: true });
+  return claimAuthorityState({ reason, force: true });
 }
 
 export async function selectCassetteLocal(cassetteId, trackId = null) {

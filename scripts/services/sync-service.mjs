@@ -1,3 +1,6 @@
+import { normalizeDuration, normalizeTimestamp } from "../core/utils.mjs";
+import { expectedEndAt as computeEnd, normalizeTrackPath } from "../models/deck-state.mjs";
+import { PreloadService } from "./preload-service.mjs";
 import { MODULE_ID, SETTINGS } from "../core/constants.mjs";
 import { logger } from "../core/logger.mjs";
 import { AuthorityService } from "../core/authority.mjs";
@@ -46,16 +49,37 @@ export class SyncService {
     }
 
     void ensureAuthorityState({ reason }).then((result) => {
-      this.#scheduleNaturalEnd(result?.state ?? getDeckState());
+      if (!this.#started || !AuthorityService.isLocalAuthority) return null;
+      this.#scheduleNaturalEndWithCache(result?.deckState ?? getDeckState());
       if (result?.command) return CassetteSocket.broadcastTransportCommand(result.command);
       return null;
     }).catch((error) => logger.warn("Authority claim failed.", error));
-    this.#scheduleNaturalEnd(getDeckState());
+    this.#scheduleNaturalEndWithCache(getDeckState());
     this.#startGmPulse();
   }
 
   static handleDeckStateChanged(deckState = {}) {
     if (!this.#started || !AuthorityService.isLocalAuthority) return;
+    this.#scheduleNaturalEndWithCache(deckState);
+  }
+
+  static handleTrackDurationKnown({ path, duration }) {
+    duration = normalizeDuration(duration);
+    if (!this.#started || !duration || !path || !AuthorityService.isLocalAuthority) return;
+    const state = getDeckState();
+    if (state.status !== "playing" || normalizeTrackPath(state.trackPath) !== normalizeTrackPath(path)) return;
+    PreloadService.recordDuration(state.trackPath, duration);
+    this.#scheduleNaturalEnd({ ...state, duration, expectedEndAt: computeEnd(state, duration) });
+  }
+
+  static #scheduleNaturalEndWithCache(deckState = {}) {
+    if (deckState.status === "playing") {
+      const cachedDuration = PreloadService.getCachedDuration(deckState.trackPath);
+      if (cachedDuration) {
+        this.#scheduleNaturalEnd({ ...deckState, duration: cachedDuration, expectedEndAt: computeEnd(deckState, cachedDuration) });
+        return;
+      }
+    }
     this.#scheduleNaturalEnd(deckState);
   }
 
@@ -110,7 +134,7 @@ export class SyncService {
   }
 
   static #scheduleNaturalEnd(deckState = {}) {
-    if (deckState.status !== "playing" || !Number.isFinite(Number(deckState.expectedEndAt))) {
+    if (deckState.status !== "playing" || normalizeTimestamp(deckState.expectedEndAt) === null) {
       if (this.#endTimer) window.clearTimeout(this.#endTimer);
       this.#endTimer = null;
       this.#scheduledEnd = null;
@@ -154,7 +178,7 @@ export class SyncService {
           duration: deckState.duration,
           endedAt: Date.now()
         });
-        if (result?.command) await CassetteSocket.broadcastTransportCommand(result.command);
+        if (result?.command && AuthorityService.isLocalAuthority) await CassetteSocket.broadcastTransportCommand(result.command);
       } catch (error) {
         logger.warn("Authoritative natural-end timer failed.", error);
       }

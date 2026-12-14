@@ -1,6 +1,6 @@
 import { MODULE_ID, SETTINGS } from "../core/constants.mjs";
 import { getDeckState, getSetting } from "../core/settings.mjs";
-import { codedError } from "../core/utils.mjs";
+import { codedError, normalizeDuration } from "../core/utils.mjs";
 import { saveJsonFile } from "../core/file-utils.mjs";
 import { canOpenWidget } from "../core/permissions.mjs";
 import { isSafeAudioPath } from "../models/validators.mjs";
@@ -123,7 +123,7 @@ function buildQaChecks(summary, library) {
   const selectedTrack = selectedCassette?.tracks?.find((track) => track.id === deckState.trackId) ?? null;
   const tracks = library.cassettes.flatMap((cassette) => (cassette.tracks ?? []).map((track) => ({ cassette, track })));
   const unsafeTrackCount = tracks.filter(({ track }) => track.path && !isSafeAudioPath(track.path, { allowRemote: false })).length;
-  const unknownDurationCount = tracks.filter(({ track }) => track.path && !Number.isFinite(Number(track.duration)) && PreloadService.getCachedDuration(track.path) === null).length;
+  const unknownDurationCount = tracks.filter(({ track }) => track.path && normalizeDuration(track.duration) === null && PreloadService.getCachedDuration(track.path) === null).length;
   const longLibrary = library.cassettes.length >= 50 || tracks.length >= 150;
 
   checks.push(qaCheck(
