@@ -41,10 +41,9 @@
       <dl>
         <dt>socketlib</dt><dd class="{{socketReadyClass}}">{{socketReadyLabel}}</dd>
         <dt>Authority GM</dt><dd>{{authorityLabel}}</dd>
-        <dt>Сессия клиента</dt><dd>{{sessionReadyLabel}}</dd>
-        <dt>Legacy raw socket</dt><dd>{{rawSocketLabel}}</dd>
+        <dt>Серверное время</dt><dd>{{serverTime}}</dd>
+        <dt>Средняя задержка</dt><dd>{{averageLatency}}</dd>
         <dt>Отклонено команд</dt><dd>{{summary.socket.rejectedCount}}</dd>
-        <dt>Активных GM-сессий</dt><dd>{{summary.socket.authoritySessionCount}}</dd>
       </dl>
     </article>
 
@@ -65,7 +64,7 @@
         <dt>action</dt><dd>{{lastCommandAction}}</dd>
         <dt>seq</dt><dd>{{lastCommandSeq}}</dd>
         <dt>playback seq</dt><dd>{{lastCommandPlaybackSeq}}</dd>
-        <dt>dispatch</dt><dd><code>{{lastCommandDispatch}}</code></dd>
+        <dt>commandId</dt><dd><code>{{lastCommandId}}</code></dd>
         <dt>path</dt><dd><code>{{trackPath}}</code></dd>
       </dl>
     </article>
@@ -73,7 +72,7 @@
     <article class="cd-diag-card">
       <h3>Audio engine</h3>
       <dl>
-        <dt>engine</dt><dd>{{audioEngine}}</dd>
+        <dt>Автозапуск заблокирован</dt><dd>{{autoplayBlocked}}</dd>
         <dt>playing</dt><dd>{{audioPlaying}}</dd>
         <dt>time</dt><dd>{{audioCurrentTime}}</dd>
         <dt>duration</dt><dd>{{audioDuration}}</dd>
@@ -101,7 +100,7 @@
       <dl>
         <dt>active</dt><dd>{{summary.sync.active}}</dd>
         <dt>interval</dt><dd>{{summary.sync.intervalSeconds}} сек.</dd>
-        <dt>last pulse</dt><dd>{{summary.sync.lastPulseAt}}</dd>
+        <dt>last pulse</dt><dd>{{lastPulseAt}}</dd>
       </dl>
     </article>
 

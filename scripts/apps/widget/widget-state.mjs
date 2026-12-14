@@ -1,3 +1,12 @@
+import { getSharedNow } from "../../core/utils.mjs";
+
+export function isShuttling(command, now = getSharedNow(), extraMs = 0) {
+  if (!command?.transportDelayMs || !["seek", "cue"].includes(command.action)) return false;
+  const elapsed = Number.isFinite(command.receivedAtPerf) ? performance.now() - command.receivedAtPerf
+    : now - Number(command.issuedAt ?? command.dispatchedAt ?? now);
+  return elapsed < Number(command.transportDelayMs) + extraMs;
+}
+
 export function statusFromTransportAction(action) {
   switch (action) {
     case "play":
@@ -20,7 +29,7 @@ export function statusFromTransportAction(action) {
   }
 }
 
-export function effectiveDeckStateFromRuntime({ runtime = null, baseState = null, now = Date.now() } = {}) {
+export function effectiveDeckStateFromRuntime({ runtime = null, baseState = null, now = getSharedNow() } = {}) {
   const base = baseState ?? {};
   const command = runtime?.command ?? null;
   const commandSeq = Number(command?.seq ?? 0);
@@ -37,18 +46,20 @@ export function effectiveDeckStateFromRuntime({ runtime = null, baseState = null
     };
   }
 
-  const status = String(command.status || statusFromTransportAction(command.action));
+  const status = String(command.status || (["closeLid", "noop"].includes(command.action) ? (base.status || "idle") : statusFromTransportAction(command.action)));
   const issuedAt = Number(command.issuedAt ?? command.dispatchedAt ?? now) || now;
   const delayMs = Math.max(0, Number(command.transportDelayMs ?? 0) || 0);
-  const shuttleActive = Boolean(delayMs && ["seek", "cue"].includes(String(command.action || "")) && (now - issuedAt) < delayMs);
+  const shuttleActive = isShuttling(command, now);
   const offset = shuttleActive && Number.isFinite(Number(command.shuttleFromOffset))
     ? Number(command.shuttleFromOffset)
     : (Number(command.offset ?? base.offset ?? 0) || 0);
-  const playbackAnchor = issuedAt + (["seek", "cue"].includes(String(command.action || "")) ? delayMs : 0);
+  const playbackAnchor = command.anchorAt ?? issuedAt + (["seek", "cue"].includes(String(command.action || "")) ? delayMs : 0);
   return {
     ...base,
     seq: Math.max(baseSeq, commandSeq),
     status,
+    trackPath: command.path ?? base.trackPath,
+    playbackRate: command.playbackRate ?? base.playbackRate,
     cassetteId: command.cassetteId ?? base.cassetteId ?? null,
     trackId: shuttleActive
       ? (command.shuttleSourceTrackId ?? command.trackId ?? base.trackId ?? null)

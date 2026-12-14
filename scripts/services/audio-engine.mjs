@@ -1,13 +1,47 @@
 import { resumeSharedAudioContextSync } from "./audio/shared-audio-context.mjs";
+import { AuthorityService } from "../core/authority.mjs";
+import { buildCommandFromDeckState } from "./deck-service.mjs";
 import { getDeckState } from "../core/settings.mjs";
 import { PreloadService } from "./preload-service.mjs";
 import { HOOKS, MODULE_ID, MODULE_TITLE, SETTINGS } from "../core/constants.mjs";
 import { logger } from "../core/logger.mjs";
 import { EffectsService } from "./effects-service.mjs";
-import { FoundrySoundHandle } from "./audio/foundry-sound-handle.mjs";
 import { NativeAudioHandle } from "./audio/native-audio-handle.mjs";
 import { commandMayMutatePlayback, makeCommandEpochContext, normalizeVolume } from "./audio/command-generation.mjs";
-import { clampOffset, compareCommandOrder, estimateOffset, normalizeTrackPath } from "../models/deck-state.mjs";
+import { getSharedNow, normalizeTimestamp } from "../core/utils.mjs";
+import { compareCommandOrder, normalizeTrackPath, playbackAnchor, projectPlaybackOffset } from "../models/deck-state.mjs";
+
+function playbackIdentity(state) {
+  return JSON.stringify([state.authorityEpoch ?? 0, state.playbackSeq ?? 0, state.status, state.cassetteId, state.trackId,
+    normalizeTrackPath(state.trackPath ?? state.path)]);
+}
+
+function mediaSessionIdentity(state) {
+  return JSON.stringify([state.playbackSeq ?? 0, state.status, state.cassetteId, state.trackId,
+    normalizeTrackPath(state.trackPath ?? state.path)]);
+}
+
+function effectsSignature(command = {}) {
+  const rate = Math.max(0.1, Number(command.playbackRate ?? 1) || 1);
+  const multiplier = Number.isFinite(Number(command.volumeMultiplier)) ? Number(command.volumeMultiplier) : 1;
+  const fx = command.nativeEffects?.enabled
+    ? {
+        enabled: true,
+        preset: command.nativeEffects.preset ?? command.effectPreset ?? null,
+        lowpass: Number(command.nativeEffects.lowpass ?? 0) || 0,
+        highpass: Number(command.nativeEffects.highpass ?? 0) || 0,
+        noise: Number(command.nativeEffects.noise ?? 0) || 0,
+        saturation: Number(command.nativeEffects.saturation ?? 0) || 0,
+        compression: Number(command.nativeEffects.compression ?? 0) || 0,
+        wowFlutter: Number(command.nativeEffects.wowFlutter ?? 0) || 0,
+        toneWobble: Number(command.nativeEffects.toneWobble ?? 0) || 0,
+        dropout: Number(command.nativeEffects.dropout ?? 0) || 0,
+        dropoutDepth: Number(command.nativeEffects.dropoutDepth ?? 0) || 0,
+        dropoutHoldMs: Number(command.nativeEffects.dropoutHoldMs ?? 0) || 0
+      }
+    : null;
+  return JSON.stringify([rate, multiplier, fx]);
+}
 
 const activationEvents = ["pointerdown", "keydown", "touchstart"];
 
@@ -42,31 +76,61 @@ class CassetteAudioEngine {
   #recover = event => {
     if (!this.#autoplayBlocked || this.#recovering || event.isTrusted === false || ["Shift", "Control", "Alt", "Meta", "CapsLock"].includes(event.key)) return;
     const state = getDeckState();
-    if (state.status !== "playing") return this.#clearRecovery();
     const intent = this.#lastPlaybackCommand;
-    const stateCommand = state.command;
-    let activeIntent = null;
-    if (intent?.path && normalizeTrackPath(state.trackPath) === normalizeTrackPath(intent.path) && state.playbackSeq === intent.playbackSeq) {
-      activeIntent = intent;
-    } else if (stateCommand?.status === "playing" && stateCommand?.path && stateCommand?.playbackSeq === state.playbackSeq) {
-      activeIntent = stateCommand;
-    }
-    if (!activeIntent) return;
+    const stateOrder = intent ? compareCommandOrder(state, intent) : 1;
+    if (stateOrder > 0 && state.status !== "playing") return this.#clearRecovery();
+    const useIntent = Boolean(intent?.path && intent.status === "playing" && stateOrder <= 0);
+    const activeIntent = useIntent ? intent : (state.status === "playing" ? buildCommandFromDeckState(state) : null);
+    if (!activeIntent?.path) return this.#clearRecovery();
+
+    const samePlaybackAsState = stateOrder >= 0 && playbackIdentity(activeIntent) === playbackIdentity(state);
+    const stateStartedAt = samePlaybackAsState ? normalizeTimestamp(state.startedAt) : null;
+    const timing = stateStartedAt
+      ? { anchorAt: stateStartedAt, offset: state.offset ?? 0 }
+      : { anchorAt: activeIntent.anchorAt, offset: activeIntent.offset };
+    const latestOrdered = this.#lastOrderedCommand;
+    const orderSource = latestOrdered && compareCommandOrder(latestOrdered, activeIntent) > 0
+      && Number(latestOrdered.authorityEpoch ?? 0) === Number(activeIntent.authorityEpoch ?? 0)
+      && Number(latestOrdered.playbackSeq ?? 0) === Number(activeIntent.playbackSeq ?? 0)
+      ? latestOrdered
+      : activeIntent;
+    const orderSourceNewerThanState = compareCommandOrder(orderSource, state) > 0;
+    const volume = !orderSourceNewerThanState && samePlaybackAsState && Number.isFinite(Number(state.volume))
+      ? state.volume
+      : (Number.isFinite(Number(orderSource.volume)) ? orderSource.volume : activeIntent.volume);
+    const freshAcoustics = useIntent && samePlaybackAsState && state.status === "playing" && state.cassetteId
+      ? buildCommandFromDeckState(state)
+      : null;
+    const acoustics = freshAcoustics
+      ? {
+          effectPreset: freshAcoustics.effectPreset,
+          playbackRate: freshAcoustics.playbackRate,
+          volumeMultiplier: freshAcoustics.volumeMultiplier,
+          nativeEffects: freshAcoustics.nativeEffects
+        }
+      : {};
+
     void resumeSharedAudioContextSync().catch(error => logger.log("Audio unlock failed.", error));
     this.#recovering = true;
     const recoverySeq = ++this.#recoverySeq;
-    const epoch = ++this.#commandEpoch;
-    const isCurrent = () => epoch === this.#commandEpoch;
-    const offset = clampOffset(estimateOffset(state), state.duration ?? activeIntent.duration);
-    void this.play({ ...activeIntent, offset, fadeInMs: 0 }, { isCurrent })
-      .catch(error => {
-        if (!isCurrent() || isAutoplayError(error) || error?.name === "AbortError") return;
-        this.#clearRecovery();
-        this.#lastError = error.message;
-        this.#notifyAudioError(error.message);
-      }).finally(() => {
+    void this.applyTransportCommand({
+      ...activeIntent,
+      ...acoustics,
+      action: "sync",
+      commandId: `unlock-${recoverySeq}`,
+      authorityEpoch: orderSource.authorityEpoch ?? activeIntent.authorityEpoch,
+      playbackSeq: orderSource.playbackSeq ?? activeIntent.playbackSeq,
+      seq: orderSource.seq ?? activeIntent.seq,
+      revision: orderSource.revision ?? activeIntent.revision,
+      ...timing,
+      volume,
+      clickSfx: false,
+      fadeInMs: 0,
+      fromUserGesture: true
+    })
+      .catch(error => logger.warn("Audio unlock failed.", error))
+      .finally(() => {
         if (this.#recoverySeq === recoverySeq) this.#recovering = false;
-        if (isCurrent()) Hooks.callAll(HOOKS.audioRuntimeChanged, this.getRuntimeState());
       });
   };
 
@@ -77,8 +141,109 @@ class CassetteAudioEngine {
   #lastPlaybackCommand = null;
   #lastError = null;
   #desiredVolume = null;
+  #worldVolume = null;
+  #worldVolumeMultiplier = 1;
   #commandEpoch = 0;
   #lastOrderedCommand = null;
+  #appliedPlaybackIdentity = null;
+  #appliedMediaSession = null;
+  #appliedEffectsSignature = null;
+  #pendingPlayback = null;
+  #deferredAcousticCheck = false;
+  #stateTimer = null;
+
+  #recordWorldVolume(volume, multiplier) {
+    if (Number.isFinite(Number(volume))) {
+      this.#worldVolume = Math.min(1, Math.max(0, Number(volume)));
+    }
+    if (multiplier !== undefined && multiplier !== null && Number.isFinite(Number(multiplier))) {
+      this.#worldVolumeMultiplier = Number(multiplier);
+    }
+    if (this.#worldVolume !== null) {
+      this.#desiredVolume = this.#normalizeOutputVolume(this.#worldVolume, this.#worldVolumeMultiplier);
+    }
+  }
+
+  #stateNeedsRecovery(state) {
+    if (!state || typeof state !== "object") return false;
+    if (playbackIdentity(state) !== this.#appliedPlaybackIdentity) return true;
+    if (state.status !== "playing") return false;
+    if (Number.isFinite(Number(state.volume)) && this.#worldVolume !== null
+      && Math.abs(Math.min(1, Math.max(0, Number(state.volume))) - this.#worldVolume) > 0.001) {
+      return true;
+    }
+    if (this.#appliedEffectsSignature !== null) {
+      const expected = effectsSignature(buildCommandFromDeckState(state));
+      if (expected !== this.#appliedEffectsSignature) return true;
+    }
+    return false;
+  }
+
+  cancelStateRecovery() {
+    if (this.#stateTimer !== null) window.clearTimeout(this.#stateTimer);
+    this.#stateTimer = null;
+  }
+
+  scheduleStateRecovery(state) {
+    if (AuthorityService.isLocalAuthority || !this.#stateNeedsRecovery(state)) return this.cancelStateRecovery();
+    if (this.#stateTimer !== null) return;
+    this.#stateTimer = window.setTimeout(async () => {
+      this.#stateTimer = null;
+      try {
+        const fresh = getDeckState();
+        if (AuthorityService.isLocalAuthority || !AuthorityService.isStateAuthorityCurrent(fresh)
+          || !this.#stateNeedsRecovery(fresh)
+          || (this.#autoplayBlocked && this.#lastPlaybackCommand && playbackIdentity(fresh) === playbackIdentity(this.#lastPlaybackCommand))) return;
+        await this.applyTransportCommand(buildCommandFromDeckState(fresh, { syncReason: "missed-transport" }));
+      } catch (error) {
+        logger.warn("Missed transport recovery failed.", error);
+      }
+    }, 1000);
+  }
+
+  async #reconcileDeferredAcoustics(identity, isCurrent) {
+    if (!isCurrent() || !this.#handle?.playing) return;
+    const fresh = getDeckState();
+    if (!fresh || fresh.status !== "playing" || !fresh.cassetteId) return;
+    if (playbackIdentity(fresh) !== identity) {
+      if (!AuthorityService.isLocalAuthority && this.#stateNeedsRecovery(fresh)) this.scheduleStateRecovery(fresh);
+      return;
+    }
+    if (!AuthorityService.isStateAuthorityCurrent(fresh)) return;
+    if (this.#lastOrderedCommand && compareCommandOrder(fresh, this.#lastOrderedCommand) < 0) return;
+
+    const freshCommand = buildCommandFromDeckState(fresh, { syncReason: "deferred-acoustics" });
+    if (this.#lastOrderedCommand && compareCommandOrder(freshCommand, this.#lastOrderedCommand) > 0) {
+      this.#lastOrderedCommand = foundry.utils.deepClone(freshCommand);
+    }
+    if (this.#lastPlaybackCommand && playbackIdentity(this.#lastPlaybackCommand) === identity) {
+      this.#lastPlaybackCommand = {
+        ...this.#lastPlaybackCommand,
+        effectPreset: freshCommand.effectPreset,
+        playbackRate: freshCommand.playbackRate,
+        volumeMultiplier: freshCommand.volumeMultiplier,
+        nativeEffects: foundry.utils.deepClone(freshCommand.nativeEffects),
+        volume: freshCommand.volume
+      };
+    }
+    this.#recordWorldVolume(freshCommand.volume, freshCommand.volumeMultiplier);
+    const targetEffectsSig = effectsSignature(freshCommand);
+    const effectsChanged = this.#appliedEffectsSignature === null || targetEffectsSig !== this.#appliedEffectsSignature;
+    if (effectsChanged) {
+      const playbackRate = Math.max(0.1, Number(freshCommand.playbackRate ?? 1) || 1);
+      await this.#handle.refreshEffects?.({
+        playbackRate,
+        nativeEffects: freshCommand.nativeEffects ?? null
+      });
+      if (!isCurrent()) return;
+      this.#appliedEffectsSignature = targetEffectsSig;
+    }
+    const targetVolume = this.#desiredVolume ?? this.#normalizeOutputVolume(freshCommand.volume ?? 0.8, freshCommand.volumeMultiplier ?? this.#worldVolumeMultiplier ?? 1);
+    if (effectsChanged || this.#handle.volume === null || Math.abs(Number(this.#handle.volume) - targetVolume) > 0.001) {
+      this.#handle.setVolume?.(targetVolume);
+    }
+  }
+
   #lastErrorNotice = { key: null, at: 0 };
 
   get lastSeq() {
@@ -111,8 +276,8 @@ class CassetteAudioEngine {
     if (this.#lastCommand?.commandId && command.commandId === this.#lastCommand.commandId) {
       return { ok: true, ignored: true, reason: "duplicate command" };
     }
+    const order = this.#lastOrderedCommand ? compareCommandOrder(command, this.#lastOrderedCommand) : 1;
     if (this.#lastOrderedCommand) {
-      const order = compareCommandOrder(command, this.#lastOrderedCommand);
       if (order < 0) {
         logger.log("Ignoring stale audio command.", command);
         return { ok: true, ignored: true, reason: "stale command" };
@@ -123,7 +288,22 @@ class CassetteAudioEngine {
       }
     }
 
+    const clonedCommand = foundry.utils.deepClone(command);
+    clonedCommand.receivedAtPerf = performance.now();
+    if (order > 0) this.#lastOrderedCommand = clonedCommand;
+    const identity = playbackIdentity(command);
+    const sessionIdentity = mediaSessionIdentity(command);
+    const mediaSessionChanged = sessionIdentity !== this.#appliedMediaSession;
+    if (command.action === "sync" && identity === this.#pendingPlayback && !command.forceRefreshEffects) {
+      if (order > 0) {
+        this.#recordWorldVolume(command.volume, command.volumeMultiplier);
+        if (this.#desiredVolume !== null) this.#handle?.setVolume?.(this.#desiredVolume);
+      }
+      this.#deferredAcousticCheck = true;
+      return { ok: true, ignored: true, reason: "playback in progress" };
+    }
     const playbackMutating = commandMayMutatePlayback(command, {
+      identityChanged: identity !== this.#appliedPlaybackIdentity,
       activePath: this.#path,
       hasActiveHandle: Boolean(this.#handle),
       isPlaying: Boolean(this.#handle?.playing)
@@ -131,16 +311,18 @@ class CassetteAudioEngine {
     const epoch = playbackMutating ? ++this.#commandEpoch : this.#commandEpoch;
     const { isCurrent } = makeCommandEpochContext(epoch, () => this.#commandEpoch);
 
-    const clonedCommand = foundry.utils.deepClone(command);
     this.#lastSeq = Math.max(this.#lastSeq, seq || this.#lastSeq);
     this.#lastCommand = clonedCommand;
-    if (command.action !== "sync" || !this.#lastOrderedCommand) this.#lastOrderedCommand = clonedCommand;
+    if (playbackMutating) {
+      this.#pendingPlayback = identity;
+      this.#deferredAcousticCheck = false;
+      this.#appliedPlaybackIdentity = null;
+      this.#appliedMediaSession = null;
+    }
     if (["stop", "pause", "eject", "open", "select", "cue"].includes(command.action)
       || (command.action === "sync" && command.status !== "playing")) this.#clearRecovery();
-    if (playbackMutating || command.forceRefreshEffects) this.#lastPlaybackCommand = clonedCommand;
-    if (Number.isFinite(Number(command.volume))) {
-      this.#desiredVolume = this.#normalizeOutputVolume(command.volume, command.volumeMultiplier ?? 1);
-    }
+    if (playbackMutating || command.action === "sync") this.#lastPlaybackCommand = clonedCommand;
+    this.#recordWorldVolume(command.volume, command.volumeMultiplier);
     this.#lastError = null;
 
     try {
@@ -191,7 +373,7 @@ class CassetteAudioEngine {
           await this.setVolume(command, { epoch, isCurrent });
           break;
         case "sync":
-          await this.sync(command, { epoch, isCurrent });
+          await this.sync(command, { epoch, isCurrent, mediaSessionChanged });
           break;
         case "select":
           await this.stop({ ...command, fadeOutMs: 0 }, { epoch, isCurrent });
@@ -203,6 +385,17 @@ class CassetteAudioEngine {
       }
 
       if (!isCurrent()) return { ok: true, ignored: true, reason: "superseded command" };
+      if (playbackMutating) {
+        this.#appliedPlaybackIdentity = identity;
+        this.#appliedMediaSession = sessionIdentity;
+        this.#pendingPlayback = null;
+      }
+      if (this.#deferredAcousticCheck && isCurrent()) {
+        this.#deferredAcousticCheck = false;
+        await this.#reconcileDeferredAcoustics(identity, isCurrent);
+        if (!isCurrent()) return { ok: true, ignored: true, reason: "superseded command" };
+      }
+      if (this.#stateTimer !== null && !this.#stateNeedsRecovery(getDeckState())) this.cancelStateRecovery();
       Hooks.callAll(HOOKS.audioRuntimeChanged, this.getRuntimeState());
       return { ok: true };
     } catch (error) {
@@ -220,6 +413,11 @@ class CassetteAudioEngine {
 
       this.#notifyAudioError(this.#lastError);
       return { ok: false, reason: this.#lastError };
+    } finally {
+      if (playbackMutating && isCurrent()) {
+        this.#pendingPlayback = null;
+        this.#deferredAcousticCheck = false;
+      }
     }
   }
 
@@ -236,7 +434,7 @@ class CassetteAudioEngine {
     if (!command.path) throw new Error("audio command has no path");
     const isCurrent = context.isCurrent ?? (() => true);
 
-    const offset = Math.max(0, Number(command.offset ?? 0) || 0);
+    const offset = context.projectedOffset ?? projectPlaybackOffset(command);
     const playbackRate = Math.max(0.1, Number(command.playbackRate ?? 1) || 1);
     const fadeInMs = Math.max(0, Number(command.fadeInMs ?? 0) || 0);
 
@@ -247,7 +445,7 @@ class CassetteAudioEngine {
       await this.#disposeHandle(oldHandle);
       if (!isCurrent()) return { ok: true, ignored: true };
 
-      const nextHandle = await this.#createHandle(command.path);
+      const nextHandle = this.#createNativeHandle(command.path);
       if (!isCurrent()) {
         await this.#disposeHandle(nextHandle);
         return { ok: true, ignored: true };
@@ -258,7 +456,7 @@ class CassetteAudioEngine {
     }
 
     const activeHandle = this.#handle;
-    const volume = this.#desiredVolume ?? this.#normalizeOutputVolume(command.volume ?? 0.8, command.volumeMultiplier ?? 1);
+    const volume = this.#desiredVolume ?? this.#normalizeOutputVolume(command.volume ?? 0.8, command.volumeMultiplier ?? this.#worldVolumeMultiplier ?? 1);
     const playOptions = {
       offset,
       volume,
@@ -269,21 +467,9 @@ class CassetteAudioEngine {
       isCurrent
     };
 
-    try {
-      const result = await activeHandle.play(playOptions);
-      if (!isCurrent() || result?.ignored) return { ok: true, ignored: true };
-    } catch (error) {
-      if (!isCurrent()) return { ok: true, ignored: true };
-      if (activeHandle?.kind !== "foundry") throw error;
-      logger.warn("Foundry Sound playback failed; retrying with native Audio.", error);
-      await this.#disposeHandle(activeHandle);
-      if (!isCurrent()) return { ok: true, ignored: true };
-      const nativeHandle = this.#createNativeHandle(command.path);
-      this.#handle = nativeHandle;
-      this.#path = command.path;
-      const result = await nativeHandle.play(playOptions);
-      if (!isCurrent() || result?.ignored) return { ok: true, ignored: true };
-    }
+    const result = await activeHandle.play(playOptions);
+    if (!isCurrent() || result?.ignored) return { ok: true, ignored: true };
+    this.#appliedEffectsSignature = effectsSignature(command);
     this.#clearRecovery();
     this.#lastError = null;
 
@@ -291,7 +477,8 @@ class CassetteAudioEngine {
   }
 
   async #performShuttle({ command = {}, epoch = 0, isCurrent = () => true, mode = "play" } = {}) {
-    const delayMs = Math.max(0, Number(command.transportDelayMs ?? 0) || 0);
+    const now = getSharedNow();
+    const delayMs = Math.max(0, playbackAnchor(command, now) - now);
     const targetOffset = Math.max(0, Number(command.offset ?? 0) || 0);
     const previewToOffset = Number.isFinite(Number(command.shuttleToOffset))
       ? Math.max(0, Number(command.shuttleToOffset))
@@ -340,12 +527,14 @@ class CassetteAudioEngine {
   async cue(command = {}, context = {}) {
     this.#clearRecovery();
     const isCurrent = context.isCurrent ?? (() => true);
-    if (!command.path || !this.#handle || this.#path !== command.path) {
-      return { ok: true, skipped: true, reason: "no matching active handle to cue" };
+    if (!this.#handle) return { ok: true, skipped: true, reason: "no matching active handle to cue" };
+    if (!command.path || this.#path !== command.path) {
+      await this.stop({ fadeOutMs: 0 }, context);
+      return { ok: true, skipped: true, reason: "stopped mismatched handle before cue" };
     }
 
     const offset = Math.max(0, Number(command.offset ?? 0) || 0);
-    const volume = this.#normalizeOutputVolume(command.volume ?? this.#handle.volume ?? 0.8, command.volumeMultiplier ?? 1);
+    const volume = this.#desiredVolume ?? this.#normalizeOutputVolume(command.volume ?? this.#handle.volume ?? 0.8, command.volumeMultiplier ?? this.#worldVolumeMultiplier ?? 1);
     await this.#handle.cue?.({ offset, volume, isCurrent });
     if (!isCurrent()) return { ok: true, ignored: true };
     return { ok: true };
@@ -359,16 +548,20 @@ class CassetteAudioEngine {
       return { ok: true, skipped: true, status: command.status };
     }
 
-    if (!command.path) return { ok: false, reason: "sync command has no path" };
+    if (!command.path) throw new Error("sync command has no path");
 
     const playbackRate = Math.max(0.1, Number(command.playbackRate ?? 1) || 1);
-    const issuedAt = Number(command.issuedAt ?? Date.now());
-    const networkElapsed = Math.max(0, (Date.now() - issuedAt) / 1000);
-    const expectedOffset = Math.max(0, (Number(command.offset ?? 0) || 0) + networkElapsed * playbackRate);
+    const now = getSharedNow();
+    const remaining = playbackAnchor(command, now) - now;
+    if (remaining > 0 && !this.#autoplayBlocked && !command.fromUserGesture) {
+      await new Promise(resolve => window.setTimeout(resolve, remaining));
+      if (!isCurrent()) return { ok: true, ignored: true };
+    }
+    const expectedOffset = projectPlaybackOffset(command);
 
-    if (!this.#handle || this.#path !== command.path || !this.#handle.playing) {
-      await this.play({ ...command, offset: expectedOffset, fadeInMs: 0 }, context);
-      return { ok: true, corrected: true, reason: "not playing or path changed" };
+    if (this.#autoplayBlocked || !this.#handle || this.#path !== command.path || !this.#handle.playing || context.mediaSessionChanged) {
+      await this.play({ ...command, fadeInMs: 0 }, { ...context, projectedOffset: expectedOffset });
+      return { ok: true, corrected: true, reason: context.mediaSessionChanged ? "playback session changed" : "not playing or path changed" };
     }
 
     if (!isCurrent()) return { ok: true, ignored: true };
@@ -377,19 +570,25 @@ class CassetteAudioEngine {
     const drift = actualOffset - expectedOffset;
 
     if (Math.abs(drift) > 2.0) {
-      await this.play({ ...command, offset: expectedOffset, fadeInMs: 0, clickSfx: false }, context);
+      await this.play({ ...command, fadeInMs: 0, clickSfx: false }, { ...context, projectedOffset: expectedOffset });
       logger.log("Audio drift hard-corrected.", { drift, expectedOffset, actualOffset });
       return { ok: true, corrected: true, mode: "hard", drift };
     }
 
-    if (command.forceRefreshEffects) {
+    const targetEffectsSig = effectsSignature(command);
+    const effectsChanged = Boolean(command.forceRefreshEffects)
+      || (this.#appliedEffectsSignature !== null && targetEffectsSig !== this.#appliedEffectsSignature);
+    if (effectsChanged) {
       await this.#handle.refreshEffects?.({
         playbackRate,
         nativeEffects: command.nativeEffects ?? null
       });
       if (!isCurrent()) return { ok: true, ignored: true };
-      const targetVolume = this.#desiredVolume ?? this.#normalizeOutputVolume(command.volume ?? 0.8, command.volumeMultiplier ?? 1);
-      this.#handle.setVolume(targetVolume);
+      this.#appliedEffectsSignature = targetEffectsSig;
+    }
+    const targetVolume = this.#desiredVolume ?? this.#normalizeOutputVolume(command.volume ?? 0.8, command.volumeMultiplier ?? this.#worldVolumeMultiplier ?? 1);
+    if (effectsChanged || this.#handle.volume === null || Math.abs(Number(this.#handle.volume) - targetVolume) > 0.001) {
+      this.#handle.setVolume?.(targetVolume);
     }
 
     if (Math.abs(drift) > 0.75) {
@@ -414,28 +613,32 @@ class CassetteAudioEngine {
     const handle = this.#handle;
     if (!handle) return;
     await handle.stop({ fadeOutMs: Math.max(0, Number(command.fadeOutMs ?? 0) || 0), isCurrent: context.isCurrent });
+    if (context.isCurrent?.() ?? true) this.#appliedEffectsSignature = null;
   }
 
   async setVolume(command = {}, context = {}) {
+    if (command.volume !== undefined && (context.isCurrent?.() ?? true)) {
+      this.#recordWorldVolume(command.volume, command.volumeMultiplier);
+    }
     if (!this.#handle) return { ok: true, skipped: true, reason: "no active audio handle" };
     const isCurrent = context.isCurrent ?? (() => true);
     if (!isCurrent()) return { ok: true, ignored: true };
-    const volume = this.#normalizeOutputVolume(command.volume ?? this.#handle.volume ?? 0.8, command.volumeMultiplier ?? 1);
+    const volume = this.#desiredVolume ?? this.#normalizeOutputVolume(command.volume ?? this.#handle.volume ?? 0.8, command.volumeMultiplier ?? this.#worldVolumeMultiplier ?? 1);
     this.#handle.setVolume?.(volume);
     return { ok: true, volume };
   }
 
   previewVolume(volume = 0.8) {
     if (!this.#handle) return { ok: true, skipped: true, reason: "no active audio handle" };
-    const normalized = this.#normalizeOutputVolume(volume, this.#lastPlaybackCommand?.volumeMultiplier ?? this.#lastCommand?.volumeMultiplier ?? 1);
+    const normalized = this.#normalizeOutputVolume(volume, this.#worldVolumeMultiplier ?? this.#lastPlaybackCommand?.volumeMultiplier ?? 1);
     this.#handle.setVolume?.(normalized);
     return { ok: true, volume: normalized };
   }
 
   refreshPersonalVolume() {
-    if (!this.#handle && !this.#lastCommand && !this.#lastPlaybackCommand) return { ok: true, skipped: true };
-    const deckVolume = this.#lastCommand?.volume ?? this.#lastPlaybackCommand?.volume ?? 0.8;
-    const multiplier = this.#lastPlaybackCommand?.volumeMultiplier ?? this.#lastCommand?.volumeMultiplier ?? 1;
+    if (!this.#handle && this.#worldVolume === null && !this.#lastCommand && !this.#lastPlaybackCommand) return { ok: true, skipped: true };
+    const deckVolume = this.#worldVolume ?? this.#lastCommand?.volume ?? this.#lastPlaybackCommand?.volume ?? 0.8;
+    const multiplier = this.#worldVolumeMultiplier ?? this.#lastPlaybackCommand?.volumeMultiplier ?? this.#lastCommand?.volumeMultiplier ?? 1;
     const volume = this.#normalizeOutputVolume(deckVolume, multiplier);
     this.#desiredVolume = volume;
     if (!this.#handle) return { ok: true, skipped: true, volume };
@@ -463,6 +666,19 @@ class CassetteAudioEngine {
   }
 
   async unload() {
+    this.cancelStateRecovery();
+    this.#appliedPlaybackIdentity = this.#pendingPlayback = null;
+    this.#deferredAcousticCheck = false;
+    this.#appliedMediaSession = null;
+    this.#appliedEffectsSignature = null;
+    this.#worldVolume = null;
+    this.#worldVolumeMultiplier = 1;
+    this.#lastOrderedCommand = null;
+    this.#lastSeq = 0;
+    this.#lastCommand = null;
+    this.#lastPlaybackCommand = null;
+    this.#desiredVolume = null;
+    this.#lastError = null;
     this.#clearRecovery();
     this.#commandEpoch += 1;
     await this.#disposeHandle(this.#handle);
@@ -480,18 +696,10 @@ class CassetteAudioEngine {
     } finally {
       if (this.#handle === handle) {
         this.#handle = null;
+        this.#appliedEffectsSignature = null;
         this.#path = null;
       }
     }
-  }
-
-  async #createHandle(path) {
-    const mode = this.#getAudioEngineMode();
-    if (mode === "foundry") {
-      const foundryHandle = await this.#tryCreateFoundrySound(path);
-      if (foundryHandle) return foundryHandle;
-    }
-    return this.#createNativeHandle(path);
   }
 
   #createNativeHandle(path) {
@@ -520,34 +728,8 @@ class CassetteAudioEngine {
       path: command.path ?? this.#path ?? event.path ?? null,
       currentTime: event.currentTime ?? handle.currentTime ?? 0,
       duration: event.duration ?? handle.duration ?? null,
-      endedAt: Date.now()
+      endedAt: getSharedNow()
     });
-  }
-
-
-  #getAudioEngineMode() {
-    try {
-      return game.settings.get(MODULE_ID, SETTINGS.audioEngine) || "native";
-    } catch (_error) {
-      return "native";
-    }
-  }
-
-  async #tryCreateFoundrySound(path) {
-    const SoundClass = foundry.audio?.Sound;
-    if (!SoundClass) return null;
-
-    try {
-      let sound = null;
-      if (typeof SoundClass.create === "function") {
-        sound = await SoundClass.create(path);
-      }
-      if (!sound) sound = new SoundClass(path);
-      return new FoundrySoundHandle(sound, path);
-    } catch (error) {
-      logger.warn("Foundry Sound handle creation failed; falling back to native Audio.", error);
-      return null;
-    }
   }
 }
 

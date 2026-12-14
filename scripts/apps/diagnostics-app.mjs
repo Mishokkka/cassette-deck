@@ -74,16 +74,17 @@ export class DiagnosticsApp extends HandlebarsApplicationMixin(ApplicationV2) {
       foundryVersion: summary.module?.foundryVersion ?? "unknown",
       socketReadyLabel: socket.ready ? "готов" : "не готов",
       socketReadyClass: socket.ready ? "is-ok" : "is-bad",
-      rawSocketLabel: socket.rawSocketRegistered ? "небезопасный legacy-канал активен" : "отключён",
+      serverTime: this.#formatTimestamp(summary.serverTime),
+      lastPulseAt: this.#formatTimestamp(summary.sync?.lastPulseAt),
       authorityLabel: socket.authority?.authorityName ?? socket.authority?.authorityUserId ?? "—",
-      sessionReadyLabel: socket.sessionReady ? "готова" : "не готова",
+      averageLatency: summary.averageLatency != null && Number.isFinite(Number(summary.averageLatency)) ? `${Math.round(Number(summary.averageLatency))} мс` : "—",
       deckStatus: deckState.status ?? "unknown",
       deckSeq: deckState.seq ?? 0,
       deckPlaybackSeq: deckState.playbackSeq ?? 0,
       cassetteTitle: summary.selected?.cassetteTitle ?? "—",
       trackTitle: summary.selected?.trackTitle ?? "—",
       trackPath: summary.selected?.trackPath ?? "",
-      audioEngine: runtime.engine ?? "—",
+      autoplayBlocked: summary.autoplayBlocked ? "да" : "нет",
       audioPlaying: runtime.playing ? "да" : "нет",
       audioCurrentTime: this.#formatSeconds(runtime.currentTime),
       audioDuration: this.#formatSeconds(runtime.duration),
@@ -91,7 +92,7 @@ export class DiagnosticsApp extends HandlebarsApplicationMixin(ApplicationV2) {
       lastCommandAction: command.action ?? "—",
       lastCommandSeq: command.seq ?? "—",
       lastCommandPlaybackSeq: command.playbackSeq ?? "—",
-      lastCommandDispatch: command.dispatchId ?? "—",
+      lastCommandId: command.commandId ?? "—",
       preloadStrategy: summary.preload?.strategy ?? "—",
       preloadCache: `${summary.preload?.cacheSize ?? 0}/${summary.preload?.maxEntries ?? 0}`,
       preloadReady: summary.preload?.ready ?? 0,
@@ -210,6 +211,10 @@ export class DiagnosticsApp extends HandlebarsApplicationMixin(ApplicationV2) {
     if (!Number.isFinite(number) || number < 0) return "—";
     if (number < 1000) return `${Math.round(number)} мс.`;
     return `${(number / 1000).toFixed(2)} сек.`;
+  }
+
+  #formatTimestamp(value) {
+    return Number(value) > 0 ? new Date(Number(value)).toLocaleTimeString() : "—";
   }
 
   #formatSeconds(value) {

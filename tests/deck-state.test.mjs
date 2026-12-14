@@ -17,6 +17,7 @@ import {
 import { DEFAULT_DECK_STATE, DEFAULT_LIBRARY, DEFAULT_PERMISSIONS, DEFAULT_WIDGET_STATE, SCHEMA_VERSIONS } from "../scripts/core/constants.mjs";
 
 test("schema versions are centralized and match defaults", () => {
+  assert.equal(Object.hasOwn(DEFAULT_DECK_STATE, "command"), false);
   assert.equal(DEFAULT_LIBRARY.schemaVersion, SCHEMA_VERSIONS.library);
   assert.equal(DEFAULT_DECK_STATE.schemaVersion, SCHEMA_VERSIONS.deckState);
   assert.equal(DEFAULT_PERMISSIONS.schemaVersion, SCHEMA_VERSIONS.permissions);

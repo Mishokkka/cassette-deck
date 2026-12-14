@@ -15,9 +15,8 @@ import {
   effectiveLayout,
   loadPlayerLayout
 } from "./widget-layout.mjs";
-import { formatTime, statusLabel, timeSlots } from "./widget-state.mjs";
+import { formatTime, isShuttling, statusLabel, timeSlots } from "./widget-state.mjs";
 
-const WIDGET_SKINS = new Set(["field", "amber", "green", "steel"]);
 
 const CASSETTE_ART_SIZE = Object.freeze({ width: 608, height: 337 });
 const CASSETTE_WHEEL_SIZE = Object.freeze({ width: 80, height: 80 });
@@ -35,11 +34,6 @@ const OVERLAY_TOOL_DEFS = Object.freeze([
   { action: "toggle-debug-overlay", icon: "fa-solid fa-vector-square", title: "Показать / скрыть debug overlay" },
   { action: "toggle-calibration-mode", icon: "fa-solid fa-ruler-combined", title: "Ручная настройка зон" }
 ]);
-
-export function widgetSkinClass(settingValue = "field") {
-  const skin = String(settingValue || "field");
-  return WIDGET_SKINS.has(skin) ? `cd-widget--skin-${skin}` : "cd-widget--skin-field";
-}
 
 export function buildWidgetControls(user = game.user) {
   return {
@@ -87,11 +81,8 @@ function buildWheelStyle(position = { x: 0, y: 0 }, wheel = CASSETTE_WHEEL_SIZE)
 
 function resolveReelSpin(runtime = null, deckState = {}) {
   const command = runtime?.command ?? null;
-  const action = String(command?.action || "");
   const clickAction = String(command?.clickAction || "");
-  const issuedAt = Number(command?.issuedAt ?? 0) || 0;
-  const delayMs = Math.max(0, Number(command?.transportDelayMs ?? 0) || 0);
-  const recentShuttle = Boolean(delayMs && issuedAt && (Date.now() - issuedAt) <= (delayMs + 80) && ["seek", "cue"].includes(action) && ["seekForward", "seekBackward", "next", "previous"].includes(clickAction));
+  const recentShuttle = Boolean(isShuttling(command, undefined, 80) && ["seekForward", "seekBackward", "next", "previous"].includes(clickAction));
 
   if (recentShuttle) {
     return {
@@ -220,7 +211,6 @@ export async function buildWidgetContext({
       libraryOpen,
       debugOverlay,
       calibrationMode,
-      skinClass: widgetSkinClass(getSetting(SETTINGS.widgetSkin)),
       canSelectCassette,
       canBrowseUnlocked,
       canEjectCassette: Boolean(selectedCassette && controls.eject),

@@ -109,7 +109,8 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
   #browse(row) {
     const input = row?.querySelector?.("[data-sfx-path]");
     if (!input) return;
-    const FilePickerClass = foundry.applications?.apps?.FilePicker ?? globalThis.FilePicker;
+    const picker = foundry.applications?.apps?.FilePicker;
+    const FilePickerClass = picker?.implementation ?? picker ?? globalThis.FilePicker;
     if (!FilePickerClass) return ui.notifications.warn("Cassette Deck: FilePicker недоступен.");
     new FilePickerClass({
       type: "audio",
@@ -118,7 +119,7 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
         input.value = path;
         input.dispatchEvent(new Event("change", { bubbles: true }));
       }
-    }).render(true);
+    }).render(picker ? { force: true } : true);
   }
 
   #clear(row) {

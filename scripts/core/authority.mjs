@@ -1,16 +1,14 @@
 import { codedError } from "./utils.mjs";
 
-const AUTHORITY_LEASE_MS = 20_000;
-
 export class AuthorityService {
   static getActiveGms() {
-    return game.users.contents
+    return (game.users?.contents ?? [])
       .filter((user) => user.isGM && user.active)
-      .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+      .sort((a, b) => (Number(b.role ?? 0) - Number(a.role ?? 0)) || String(a.id).localeCompare(String(b.id)));
   }
 
   static get authorityUser() {
-    return this.getActiveGms()[0] ?? null;
+    return game.users?.activeGM ?? this.getActiveGms()[0] ?? null;
   }
 
   static get authorityUserId() {
@@ -31,11 +29,7 @@ export class AuthorityService {
 
   static isStateAuthorityCurrent(deckState = {}) {
     const expected = this.authorityUserId;
-    if (!expected) return false;
-    if (deckState.authorityUserId && deckState.authorityUserId !== expected) return false;
-    const heartbeatAt = Number(deckState.authorityHeartbeatAt ?? 0);
-    if (!heartbeatAt) return true;
-    return Date.now() - heartbeatAt <= AUTHORITY_LEASE_MS || this.isLocalAuthority;
+    return Boolean(expected && (!deckState.authorityUserId || deckState.authorityUserId === expected));
   }
 
   static getStatus(deckState = null) {
@@ -46,8 +40,7 @@ export class AuthorityService {
       activeGms: this.getActiveGms().map((user) => ({ id: user.id, name: user.name })),
       stateAuthorityUserId: deckState?.authorityUserId ?? null,
       stateAuthorityEpoch: Number(deckState?.authorityEpoch ?? 0),
-      stateHeartbeatAt: Number(deckState?.authorityHeartbeatAt ?? 0) || null,
-      leaseMs: AUTHORITY_LEASE_MS
+      stateHeartbeatAt: Number(deckState?.authorityHeartbeatAt ?? 0) || null
     };
   }
 }

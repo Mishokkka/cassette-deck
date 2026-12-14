@@ -1,3 +1,8 @@
+export function getSharedNow() {
+  const now = Number(globalThis.game?.time?.serverTime);
+  return Number.isFinite(now) && now > 0 ? now : Date.now();
+}
+
 export function clampNumber(value, min, max, fallback = min) {
   const number = Number(value);
   if (!Number.isFinite(number)) return fallback;

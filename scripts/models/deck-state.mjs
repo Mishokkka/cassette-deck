@@ -1,4 +1,4 @@
-import { normalizeDuration } from "../core/utils.mjs";
+import { getSharedNow, normalizeDuration, normalizeTimestamp } from "../core/utils.mjs";
 export function nextSequence(deckState) {
   const seq = Number(deckState?.seq ?? 0);
   return Number.isFinite(seq) ? seq + 1 : 1;
@@ -19,7 +19,18 @@ export function normalizePlaybackRate(value) {
   return Number.isFinite(rate) ? Math.min(4, Math.max(0.1, rate)) : 1;
 }
 
-export function estimateOffset(deckState, now = Date.now()) {
+export function playbackAnchor(command = {}, now = getSharedNow()) {
+  return normalizeTimestamp(command.anchorAt) ?? ((normalizeTimestamp(command.issuedAt) ?? Number(now))
+    + Math.max(0, Number(command.transportDelayMs ?? 0) || 0));
+}
+
+export function projectPlaybackOffset(command = {}, now = getSharedNow()) {
+  const anchor = playbackAnchor(command, now);
+  const elapsed = command.status === "playing" ? Math.max(0, now - anchor) / 1000 : 0;
+  return clampOffset((Number(command.offset) || 0) + elapsed * normalizePlaybackRate(command.playbackRate), command.duration);
+}
+
+export function estimateOffset(deckState, now = getSharedNow()) {
   const baseOffset = Math.max(0, Number(deckState?.offset ?? 0) || 0);
   if (deckState?.status !== "playing" || !deckState.startedAt) return baseOffset;
 
@@ -27,7 +38,7 @@ export function estimateOffset(deckState, now = Date.now()) {
   return baseOffset + elapsed * normalizePlaybackRate(deckState.playbackRate);
 }
 
-export function snapshotPlayback(deckState = {}, now = Date.now()) {
+export function snapshotPlayback(deckState = {}, now = getSharedNow()) {
   const offset = estimateOffset(deckState, now);
   return {
     ...deckState,
@@ -36,14 +47,14 @@ export function snapshotPlayback(deckState = {}, now = Date.now()) {
   };
 }
 
-export function expectedEndAt(deckState = {}, duration = deckState.duration, now = Date.now()) {
+export function expectedEndAt(deckState = {}, duration = deckState.duration, now = getSharedNow()) {
   const mediaDuration = Number(duration);
   if (deckState.status !== "playing" || !Number.isFinite(mediaDuration) || mediaDuration <= 0) return null;
   const remaining = Math.max(0, mediaDuration - estimateOffset(deckState, now));
   return Math.max(Number(now), Number(deckState.startedAt) || 0) + (remaining / normalizePlaybackRate(deckState.playbackRate)) * 1000;
 }
 
-export function shouldAcceptNaturalEnd(payload = {}, deckState = {}, now = Date.now(), toleranceMs = 1000) {
+export function shouldAcceptNaturalEnd(payload = {}, deckState = {}, now = getSharedNow(), toleranceMs = 1000) {
   if (deckState?.status !== "playing") return { ok: false, reason: "deck is not playing" };
 
   const currentPlaybackSeq = normalizePlaybackSequence(deckState.playbackSeq ?? deckState.seq);

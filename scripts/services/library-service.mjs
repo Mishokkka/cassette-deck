@@ -27,13 +27,6 @@ function getLibrarySnapshot() {
     return librarySnapshotCache;
   }
 
-  if (librarySnapshotCache
-    && librarySnapshotCache.revision === revision
-    && librarySnapshotCache.updatedAt === updatedAt
-    && librarySnapshotCache.cassetteCount === cassetteCount) {
-    return librarySnapshotCache;
-  }
-
   const library = normalizeLibrary(raw);
   librarySnapshotCache = {
     raw,

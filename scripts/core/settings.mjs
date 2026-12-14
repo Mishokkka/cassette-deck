@@ -41,19 +41,6 @@ export function registerSettings() {
     default: true
   });
 
-  game.settings.register(MODULE_ID, SETTINGS.audioEngine, {
-    name: "Cassette Deck: аудиодвижок",
-    hint: "Native Audio работает отдельно от регулятора Music. Foundry Sound оставлен для диагностики.",
-    scope: "client",
-    config: false,
-    type: String,
-    choices: {
-      native: "Native Audio (отдельно от Music)",
-      foundry: "Foundry Sound (legacy fallback)"
-    },
-    default: "native"
-  });
-
   game.settings.register(MODULE_ID, SETTINGS.autoSyncOnReady, {
     name: "Cassette Deck: синхронизация при входе",
     hint: "Если включено, клиент после входа в мир запрашивает актуальное состояние кассетника у GM и подключается к текущему воспроизведению.",
@@ -74,8 +61,9 @@ export function registerSettings() {
     range: {
       min: 0,
       max: 60,
-      step: 1
-    }
+      step: 5
+    },
+    onChange: () => Hooks.callAll(HOOKS.syncPulseIntervalChanged)
   });
 
 
@@ -188,22 +176,6 @@ export function registerSettings() {
     onChange: () => Hooks.callAll(HOOKS.widgetStateChanged, getWidgetState())
   });
 
-  game.settings.register(MODULE_ID, SETTINGS.widgetSkin, {
-    name: "Cassette Deck: внешний вид виджета",
-    hint: "Legacy setting. Текущий виджет использует ассеты player-v2.",
-    scope: "client",
-    config: false,
-    type: String,
-    choices: {
-      field: "Полевой кассетник",
-      amber: "Янтарный терминал",
-      green: "Военный зеленый",
-      steel: "Старый металл"
-    },
-    default: "field",
-    onChange: () => Hooks.callAll(HOOKS.widgetStateChanged, getWidgetState())
-  });
-
   game.settings.register(MODULE_ID, SETTINGS.widgetState, {
     name: "Cassette Deck: состояние виджета",
     scope: "client",
@@ -222,7 +194,7 @@ export function registerSettings() {
     restricted: true,
     type: Object,
     default: {},
-    onChange: () => Hooks.callAll(HOOKS.widgetStateChanged, getWidgetState())
+    onChange: () => Hooks.callAll(HOOKS.layoutOverrideChanged)
   });
 
   game.settings.register(MODULE_ID, SETTINGS.library, {
