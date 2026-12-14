@@ -784,3 +784,174 @@ test("out-of-order effectsEnabledChanged and libraryChanged schedule client reco
   assert.equal(refreshEffects.mock.callCount(), 2);
   assert.equal(refreshEffects.mock.calls.at(-1).arguments[0].nativeEffects.lowpass, 900);
 });
+
+test("pending playback reconciles deferred effects recovery after play settles with pulses disabled", async t => {
+  game.user = player;
+  values.preloadStrategy = "none";
+  values.syncPulseInterval = 0;
+  values.library = {
+    revision: 1,
+    cassettes: [{
+      id: "tape",
+      effects: { preset: "old-tape", playbackRate: 1, volumeMultiplier: 0.6, lowpass: 5600 },
+      tracks: [{ id: "one", path: "a.mp3", duration: 60 }]
+    }]
+  };
+  values.deckState = state({ playbackRate: 1, volume: 0.7 });
+
+  let playCalls = 0;
+  let releasePlay;
+  startPlayback = () => {
+    playCalls += 1;
+    return new Promise(resolve => { releasePlay = resolve; });
+  };
+  const refreshEffects = t.mock.method(NativeAudioHandle.prototype, "refreshEffects");
+
+  const pending = AudioEngine.applyTransportCommand(buildCommandFromDeckState(values.deckState, { action: "play" }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(playCalls, 1);
+
+  values.library = {
+    revision: 2,
+    cassettes: [{
+      id: "tape",
+      effects: { preset: "old-tape", playbackRate: 1, volumeMultiplier: 0.2, lowpass: 900 },
+      tracks: [{ id: "one", path: "a.mp3", duration: 60 }]
+    }]
+  };
+  AudioEngine.scheduleStateRecovery(values.deckState);
+  assert.equal(timers.size, 1);
+  await nextTimer();
+  assert.equal(timers.size, 0);
+  assert.equal(playCalls, 1);
+
+  releasePlay();
+  await pending;
+
+  assert.equal(playCalls, 1);
+  assert.equal(refreshEffects.mock.callCount(), 1);
+  assert.equal(refreshEffects.mock.calls[0].arguments[0].nativeEffects.lowpass, 900);
+  assert.ok(Math.abs(AudioEngine.getRuntimeState().volume - 0.14) < 1e-6);
+  assert.equal(timers.size, 0);
+
+  AudioEngine.scheduleStateRecovery(values.deckState);
+  assert.equal(timers.size, 0);
+});
+
+test("autoplay unlock refreshes acoustics from library/world while preserving newer volume and transport intent", async t => {
+  game.user = player;
+  values.preloadStrategy = "none";
+  values.syncPulseInterval = 0;
+  const blocked = Object.assign(new Error("blocked"), { name: "NotAllowedError" });
+  const playSpy = t.mock.method(NativeAudioHandle.prototype, "play");
+
+  values.library = {
+    revision: 1,
+    cassettes: [{
+      id: "tape",
+      effects: { preset: "old-tape", playbackRate: 1, volumeMultiplier: 0.6, lowpass: 5600 },
+      tracks: [{ id: "one", path: "a.mp3", duration: 60 }]
+    }]
+  };
+  values.deckState = state({ playbackRate: 1, volume: 0.7 });
+
+  startPlayback = () => Promise.reject(blocked);
+  await AudioEngine.applyTransportCommand(buildCommandFromDeckState(values.deckState, { action: "play" }));
+  assert.equal(AudioEngine.getRuntimeState().autoplayBlocked, true);
+
+  values.library = {
+    revision: 2,
+    cassettes: [{
+      id: "tape",
+      effects: { preset: "old-tape", playbackRate: 1, volumeMultiplier: 0.2, lowpass: 900 },
+      tracks: [{ id: "one", path: "a.mp3", duration: 60 }]
+    }]
+  };
+  AudioEngine.scheduleStateRecovery(values.deckState);
+  await nextTimer();
+  assert.equal(AudioEngine.getRuntimeState().autoplayBlocked, true);
+
+  startPlayback = () => Promise.resolve();
+  listeners.get("pointerdown")({ isTrusted: true });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(AudioEngine.getRuntimeState().autoplayBlocked, false);
+  assert.equal(AudioEngine.getRuntimeState().playing, true);
+  assert.ok(Math.abs(AudioEngine.getRuntimeState().volume - 0.14) < 1e-6);
+  assert.equal(playSpy.mock.calls.at(-1).arguments[0].nativeEffects.lowpass, 900);
+
+  await AudioEngine.unload();
+
+  // Newer socket volume preserved while refreshing acoustics from library/world
+  values.library = {
+    revision: 2,
+    cassettes: [{
+      id: "tape",
+      effects: { preset: "old-tape", playbackRate: 1, volumeMultiplier: 0.6, lowpass: 5600 },
+      tracks: [{ id: "one", path: "a.mp3", duration: 60 }]
+    }]
+  };
+  values.deckState = state({ seq: 4, revision: 4, playbackSeq: 4, playbackRate: 1, volume: 0.7 });
+  startPlayback = () => Promise.reject(blocked);
+  await AudioEngine.applyTransportCommand(buildCommandFromDeckState(values.deckState, { action: "play" }));
+  await AudioEngine.applyTransportCommand({
+    action: "volume",
+    seq: 5,
+    revision: 5,
+    playbackSeq: 4,
+    authorityEpoch: 1,
+    volume: 0.5,
+    clickSfx: false
+  });
+  values.library = {
+    revision: 3,
+    cassettes: [{
+      id: "tape",
+      effects: { preset: "old-tape", playbackRate: 1, volumeMultiplier: 0.2, lowpass: 900 },
+      tracks: [{ id: "one", path: "a.mp3", duration: 60 }]
+    }]
+  };
+  startPlayback = () => Promise.resolve();
+  listeners.get("pointerdown")({ isTrusted: true });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(Math.abs(AudioEngine.getRuntimeState().volume - 0.10) < 1e-6);
+  assert.equal(playSpy.mock.calls.at(-1).arguments[0].nativeEffects.lowpass, 900);
+
+  await AudioEngine.unload();
+
+  // Newer socket transport intent preserved over lagging world deckState
+  values.deckState = state({ seq: 4, revision: 4, playbackSeq: 4, playbackRate: 1, volume: 0.7 });
+  values.library = {
+    revision: 3,
+    cassettes: [{
+      id: "tape",
+      effects: { preset: "old-tape", playbackRate: 1, volumeMultiplier: 0.2, lowpass: 900 },
+      tracks: [{ id: "one", path: "a.mp3", duration: 60 }]
+    }]
+  };
+  startPlayback = () => Promise.reject(blocked);
+  await AudioEngine.applyTransportCommand({
+    commandId: "newer-socket-play",
+    action: "play",
+    status: "playing",
+    seq: 6,
+    revision: 6,
+    playbackSeq: 6,
+    authorityEpoch: 1,
+    cassetteId: "tape",
+    trackId: "one",
+    path: "a.mp3",
+    offset: 0,
+    anchorAt: now,
+    issuedAt: now,
+    playbackRate: 1,
+    volume: 0.7,
+    volumeMultiplier: 0.6,
+    clickSfx: false,
+    nativeEffects: { enabled: true, preset: "old-tape", lowpass: 5600 }
+  });
+  startPlayback = () => Promise.resolve();
+  listeners.get("pointerdown")({ isTrusted: true });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(Math.abs(AudioEngine.getRuntimeState().volume - 0.42) < 1e-6);
+  assert.equal(playSpy.mock.calls.at(-1).arguments[0].nativeEffects.lowpass, 5600);
+});

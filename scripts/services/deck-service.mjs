@@ -157,7 +157,7 @@ export function buildCommandFromDeckState(deckState = {}, options = {}) {
     volume: deckState.volume ?? 0.8,
     lidOpen: Boolean(deckState.lidOpen),
     issuedAt: now,
-    controllerUserId: deckState.authorityUserId ?? game.user.id,
+    controllerUserId: deckState.authorityUserId ?? game.user?.id ?? null,
     effectPreset: effects.preset,
     playbackRate,
     volumeMultiplier: effects.volumeMultiplier,

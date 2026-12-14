@@ -94,15 +94,28 @@ class CassetteAudioEngine {
       && Number(latestOrdered.playbackSeq ?? 0) === Number(activeIntent.playbackSeq ?? 0)
       ? latestOrdered
       : activeIntent;
-    const volume = samePlaybackAsState && Number.isFinite(Number(state.volume))
+    const orderSourceNewerThanState = compareCommandOrder(orderSource, state) > 0;
+    const volume = !orderSourceNewerThanState && samePlaybackAsState && Number.isFinite(Number(state.volume))
       ? state.volume
       : (Number.isFinite(Number(orderSource.volume)) ? orderSource.volume : activeIntent.volume);
+    const freshAcoustics = useIntent && samePlaybackAsState && state.status === "playing" && state.cassetteId
+      ? buildCommandFromDeckState(state)
+      : null;
+    const acoustics = freshAcoustics
+      ? {
+          effectPreset: freshAcoustics.effectPreset,
+          playbackRate: freshAcoustics.playbackRate,
+          volumeMultiplier: freshAcoustics.volumeMultiplier,
+          nativeEffects: freshAcoustics.nativeEffects
+        }
+      : {};
 
     void resumeSharedAudioContextSync().catch(error => logger.log("Audio unlock failed.", error));
     this.#recovering = true;
     const recoverySeq = ++this.#recoverySeq;
     void this.applyTransportCommand({
       ...activeIntent,
+      ...acoustics,
       action: "sync",
       commandId: `unlock-${recoverySeq}`,
       authorityEpoch: orderSource.authorityEpoch ?? activeIntent.authorityEpoch,
@@ -136,6 +149,7 @@ class CassetteAudioEngine {
   #appliedMediaSession = null;
   #appliedEffectsSignature = null;
   #pendingPlayback = null;
+  #deferredAcousticCheck = false;
   #stateTimer = null;
 
   #recordWorldVolume(volume, multiplier) {
@@ -185,6 +199,49 @@ class CassetteAudioEngine {
         logger.warn("Missed transport recovery failed.", error);
       }
     }, 1000);
+  }
+
+  async #reconcileDeferredAcoustics(identity, isCurrent) {
+    if (!isCurrent() || !this.#handle?.playing) return;
+    const fresh = getDeckState();
+    if (!fresh || fresh.status !== "playing" || !fresh.cassetteId) return;
+    if (playbackIdentity(fresh) !== identity) {
+      if (!AuthorityService.isLocalAuthority && this.#stateNeedsRecovery(fresh)) this.scheduleStateRecovery(fresh);
+      return;
+    }
+    if (!AuthorityService.isStateAuthorityCurrent(fresh)) return;
+    if (this.#lastOrderedCommand && compareCommandOrder(fresh, this.#lastOrderedCommand) < 0) return;
+
+    const freshCommand = buildCommandFromDeckState(fresh, { syncReason: "deferred-acoustics" });
+    if (this.#lastOrderedCommand && compareCommandOrder(freshCommand, this.#lastOrderedCommand) > 0) {
+      this.#lastOrderedCommand = foundry.utils.deepClone(freshCommand);
+    }
+    if (this.#lastPlaybackCommand && playbackIdentity(this.#lastPlaybackCommand) === identity) {
+      this.#lastPlaybackCommand = {
+        ...this.#lastPlaybackCommand,
+        effectPreset: freshCommand.effectPreset,
+        playbackRate: freshCommand.playbackRate,
+        volumeMultiplier: freshCommand.volumeMultiplier,
+        nativeEffects: foundry.utils.deepClone(freshCommand.nativeEffects),
+        volume: freshCommand.volume
+      };
+    }
+    this.#recordWorldVolume(freshCommand.volume, freshCommand.volumeMultiplier);
+    const targetEffectsSig = effectsSignature(freshCommand);
+    const effectsChanged = this.#appliedEffectsSignature === null || targetEffectsSig !== this.#appliedEffectsSignature;
+    if (effectsChanged) {
+      const playbackRate = Math.max(0.1, Number(freshCommand.playbackRate ?? 1) || 1);
+      await this.#handle.refreshEffects?.({
+        playbackRate,
+        nativeEffects: freshCommand.nativeEffects ?? null
+      });
+      if (!isCurrent()) return;
+      this.#appliedEffectsSignature = targetEffectsSig;
+    }
+    const targetVolume = this.#desiredVolume ?? this.#normalizeOutputVolume(freshCommand.volume ?? 0.8, freshCommand.volumeMultiplier ?? this.#worldVolumeMultiplier ?? 1);
+    if (effectsChanged || this.#handle.volume === null || Math.abs(Number(this.#handle.volume) - targetVolume) > 0.001) {
+      this.#handle.setVolume?.(targetVolume);
+    }
   }
 
   #lastErrorNotice = { key: null, at: 0 };
@@ -242,6 +299,7 @@ class CassetteAudioEngine {
         this.#recordWorldVolume(command.volume, command.volumeMultiplier);
         if (this.#desiredVolume !== null) this.#handle?.setVolume?.(this.#desiredVolume);
       }
+      this.#deferredAcousticCheck = true;
       return { ok: true, ignored: true, reason: "playback in progress" };
     }
     const playbackMutating = commandMayMutatePlayback(command, {
@@ -257,6 +315,7 @@ class CassetteAudioEngine {
     this.#lastCommand = clonedCommand;
     if (playbackMutating) {
       this.#pendingPlayback = identity;
+      this.#deferredAcousticCheck = false;
       this.#appliedPlaybackIdentity = null;
       this.#appliedMediaSession = null;
     }
@@ -329,6 +388,12 @@ class CassetteAudioEngine {
       if (playbackMutating) {
         this.#appliedPlaybackIdentity = identity;
         this.#appliedMediaSession = sessionIdentity;
+        this.#pendingPlayback = null;
+      }
+      if (this.#deferredAcousticCheck && isCurrent()) {
+        this.#deferredAcousticCheck = false;
+        await this.#reconcileDeferredAcoustics(identity, isCurrent);
+        if (!isCurrent()) return { ok: true, ignored: true, reason: "superseded command" };
       }
       if (this.#stateTimer !== null && !this.#stateNeedsRecovery(getDeckState())) this.cancelStateRecovery();
       Hooks.callAll(HOOKS.audioRuntimeChanged, this.getRuntimeState());
@@ -349,7 +414,10 @@ class CassetteAudioEngine {
       this.#notifyAudioError(this.#lastError);
       return { ok: false, reason: this.#lastError };
     } finally {
-      if (playbackMutating && isCurrent()) this.#pendingPlayback = null;
+      if (playbackMutating && isCurrent()) {
+        this.#pendingPlayback = null;
+        this.#deferredAcousticCheck = false;
+      }
     }
   }
 
@@ -600,6 +668,7 @@ class CassetteAudioEngine {
   async unload() {
     this.cancelStateRecovery();
     this.#appliedPlaybackIdentity = this.#pendingPlayback = null;
+    this.#deferredAcousticCheck = false;
     this.#appliedMediaSession = null;
     this.#appliedEffectsSignature = null;
     this.#worldVolume = null;
