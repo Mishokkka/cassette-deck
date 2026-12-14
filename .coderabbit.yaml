@@ -1,0 +1,101 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+
+language: "ru-RU"
+tone_instructions: "Пиши кратко, конкретно и по делу на русском языке. Фокусируйся на реальных багах, гонках, Web Audio, Foundry v13 API и плавности UI, без лишней церемонии."
+
+reviews:
+  profile: "assertive"
+  request_changes_workflow: false
+  high_level_summary: true
+  collapse_walkthrough: false
+  review_status: true
+  poem: false
+  in_progress_fortune: false
+
+  auto_review:
+    enabled: true
+    drafts: false
+    auto_incremental_review: true
+    base_branches:
+      - "main"
+    ignore_title_keywords:
+      - "WIP"
+      - "DO NOT MERGE"
+
+  path_filters:
+    - "!assets/**/*.webp"
+    - "!assets/**/*.ttf"
+    - "!CHANGELOG.md"
+
+  path_instructions:
+    - path: "module.json"
+      instructions: |
+        - Модуль нацелен на Foundry VTT v13 (минимум 13, verified 13.351) и обязательно требует активный `socketlib`.
+        - Поле `"socket": true` ДОЛЖНО оставаться в `module.json`, иначе `socketlib` отказывается регистрировать канал модуля. Не предлагай его удалять.
+
+    - path: "scripts/core/**/*.mjs"
+      instructions: |
+        - Модель угроз: дружеский доверительный стол (защита от случайных ошибок, гонок, утечек заметок и ролевой доступ GM/игроков). НЕ предлагай возвращать самописные сессионные токены, WebCrypto-подписи, принудительный HTTPS или polling-подтверждение в БД на каждый клик.
+        - Идентичность отправителя в `socketlib` берётся напрямую из `this.socketdata.userId` в обычных `function`-обработчиках (без `.bind()` и стрелочных функций).
+        - Для вызовов от клиентов к authority-GM должен использоваться `executeAsUser(handler, authorityUserId, payload)`, а НЕ `executeAsGM` (вторичный/ассистент GM выполнит `executeAsGM` локально).
+        - Все GM RPC-обработчики должны оборачиваться в `try/catch` и возвращать `formatErrorResult(error)`, иначе `socketlib` стирает код ошибки (`PERMISSION_DENIED`, `THROTTLED`, `LIBRARY_CONFLICT`) в `SocketlibRemoteException`. Клиентские fire-and-forget приёмники (`executeForOthers`) также должны ловить и логировать ошибки.
+        - Единое время для транспорта и таймеров: Foundry v13 `game.time.serverTime` через `getSharedNow()` (с fallback на `Date.now()` в тестах), не сырой локальный `Date.now()` разных ПК.
+        - `effectsEnabled` и `fadeMs` — строго мировые настройки (`scope: "world", restricted: true`); игроки не могут отключать деградацию кассеты.
+
+    - path: "scripts/services/audio/**/*.mjs"
+      instructions: |
+        - Используй единый общий `AudioContext` (`shared-audio-context.mjs`), закрываемый только в `AudioEngine.unload()` (не при закрытии предпрослушки GM).
+        - `NativeAudioHandle` должен чётко разделять 3 состояния вывода (`direct`, `attached-dry`, `attached-dsp`) с реальным сухим байпасом `source -> dryGain -> masterGain` при выключенных эффектах или пресете `clean`. Не создавай `MediaElementAudioSourceNode` повторно для одного `HTMLMediaElement`.
+        - Громкость, mute и fade при подключённом графе должны идти исключительно через `#masterGain` через единый `#setOutputGain(...)`, держа `this.audio.volume = 1` (исключить `volume²`).
+        - Перед каждым `linearRampToValueAtTime` обязательно вызывай `cancelScheduledValues(now)` (или `cancelAndHoldAtTime`) + `setValueAtTime(current, now)`.
+        - Никаких fade на `requestAnimationFrame`; корректно обрабатывай `visibilitychange` (в том числе уход в фон посреди fade) и не зависай на JS-таймерах в фоновых вкладках.
+        - Устаревший промис `play()` после смены `playToken` ни в коем случае не должен вызывать `this.audio.pause()` поверх более нового запуска; проверяй владение поколением после каждого `await`.
+        - При блокировке autoplay слушатели жеста (`pointerdown`/`keydown`) должны сниматься при `stop`/`pause`/`eject`/`unload`, чтобы поздний клик не воскрешал остановленный звук.
+        - Для LFO Wow/Flutter на `DelayNode` амплитуды считаются раздельно из пикового отклонения скорости через `A = D / (2 * Math.PI * f)`; осцилляторы и запланированная автоматизация должны полностью останавливаться при паузе/отключении эффектов; `preservesPitch = false` при активных эффектах обязательно сбрасывается обратно в `true` на чистом звуке.
+        - Сетевой фон 50/100 Гц подключается после `dropoutGain` прямо в `#masterGain`, чтобы его не резал `noiseHighpass` и не глушили провалы плёнки.
+
+    - path: "{scripts/services/audio-engine.mjs,scripts/services/effects-service.mjs}"
+      instructions: |
+        - `personalMute` и `personalVolume` обязаны распространяться на основной звук, шум/фон, SFX кнопок (через `sfxPersonalGain` + реестр активных HTML fallback-элементов) и локальную предпрослушку GM.
+        - `AudioEngine.previewVolume()` должен учитывать `volumeMultiplier` активного пресета; `AudioEngine.sync()` не должен пропускать `forceRefreshEffects` и обновление громкости при soft-drift.
+        - Отдельно отслеживай порядок последней команды и применённую идентичность воспроизведения (`authorityEpoch`, `playbackSeq`, `status`, `cassetteId`, `trackId`, `path`), чтобы равнопорядковый `sync` не ломал активный старт/перемотку, а пропуск `Play` до `Volume` корректно восстанавливался.
+
+    - path: "scripts/services/**/*.mjs"
+      instructions: |
+        - Все публичные мутации деки в `deck-service.mjs` должны сериализоваться в `deckCommandQueue` (без рекурсивного постановки в очередь из внутренних хелперов, без запуска/затухания аудио внутри очереди).
+        - При смене `(cassetteId, trackId, normalizedTrackPath)` принудительно сбрасывай `duration` и `expectedEndAt` в `null` — запрещено наследование длительности предыдущего трека.
+        - Используй одну каноническую функцию проекции позиции `projectPlaybackOffset` (без двойной сетевой компенсации в `sync()` -> `play()`).
+        - Таймеры `expectedEndAt` / `SyncService.#scheduleNaturalEnd` обязаны проверять положительное конечное значение (учитывая, что `Number(null) === 0`), а `#endTimer` на authority-GM не должен обрывать активно играющий локальный трек.
+
+    - path: "scripts/models/**/*.mjs"
+      instructions: |
+        - `normalizeTrack` обязан сохранять неизвестную длительность как `null` (через `normalizeDuration`), а не превращать `null` в `0`.
+        - Валидатор путей `validators.mjs` должен отделять `?query` / `#fragment` до декодирования, безопасно декодировать кириллицу и `%20`/`%23`, разрешать буквальный `%` (без `URIError`), и без исключений отклонять битый UTF-8, URI-схемы, `//` и traversal `..`.
+
+    - path: "scripts/apps/**/*.mjs"
+      instructions: |
+        - Используй только Foundry v13 `ApplicationV2`, `HandlebarsApplicationMixin` и нативный DOM (никакого jQuery). Для выборщика файлов и шрифтов используй `foundry.applications.apps.FilePicker.implementation` и `foundry.applications.settings.menus.FontConfig` с аккуратными fallback.
+        - `getSceneControlButtons` в v13 передаёт объект (Record), а не массив; при смене прав вызывай `ui.controls?.render?.({ reset: true })`. Регистрация `game.keybindings` должна идти в `init`.
+        - В `CassetteWidget` соблюдай границу Patch (`#syncDomFromState`) vs Structural Render (`HOOKS.layoutOverrideChanged`, права, библиотека, калибровка). Контроллеры указателя должны вызывать `detach()` в `attach()`, отслеживать `lostpointercapture`/`pointercancel` и откладывать полные ререндеры через `onInteractionEnd`.
+        - Расшифровка трека (`transcript`) выводится строго как plain text (никогда HTML) и только если кассета видима пользователю.
+        - В `CassetteLibraryApp` сохраняй несохранённый `#draft` с неизменной `#draftBaseRevision` и изолируй локальную предпрослушку GM от мирового транспорта и автопереходов.
+
+    - path: "{templates/**/*.hbs,styles/**/*.css}"
+      instructions: |
+        - Не меняй координаты калибруемых зон `player-v2` без необходимости; ретро-СССР бегущая строка и расшифровка размещаются строго под `.cd-player-shell`.
+        - Все CSS-правила должны быть изолированы под `.cassette-deck`; правило `.cd-widget [hidden] { display: none !important; }` не должно ломаться явными `display`.
+
+    - path: "tests/**/*.mjs"
+      instructions: |
+        - Используй только встроенный `node:test` и `node:assert/strict` (никаких внешних npm-зависимостей). Тесты обязаны работать под `npm run check`.
+
+chat:
+  auto_reply: true
+
+knowledge_base:
+  opt_out: false
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "ARCHITECTURE.md"
+      - "PLAN.md"
