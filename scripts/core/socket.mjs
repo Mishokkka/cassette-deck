@@ -139,8 +139,24 @@ class CassetteSocketService {
     try {
       const authorityId = AuthorityService.authorityUserId;
       const result = await this.#callAuthority(SOCKETS.gmSyncRequest, { reason });
-      if (result?.ok && result.command && authorityId === AuthorityService.authorityUserId) await this.#apply(result.command);
-      return result;
+      if (!result?.ok || !result.command) return result;
+      if (authorityId !== AuthorityService.authorityUserId) {
+        return { ok: false, ignored: true, code: "AUTHORITY_CHANGED", reason: "active GM changed during sync" };
+      }
+      if (compareCommandOrder(result.command, getDeckState()) < 0) {
+        return { ok: false, ignored: true, code: "STALE_SYNC", reason: "sync response is older than current deck state" };
+      }
+      const applyResult = await this.#apply(result.command);
+      if (applyResult?.ok === false) {
+        return {
+          ...result,
+          ok: false,
+          code: applyResult.code ?? "APPLY_FAILED",
+          reason: applyResult.reason ?? "local sync apply failed",
+          applyResult
+        };
+      }
+      return { ...result, applyResult };
     } catch (error) {
       return formatErrorResult(error, "GM sync request failed", "SOCKET_ERROR");
     }

@@ -4,7 +4,7 @@ import { logger } from "./logger.mjs";
 import { getSetting, setSetting } from "./settings.mjs";
 import { AuthorityService } from "./authority.mjs";
 import { normalizeCassette } from "../models/cassette.mjs";
-import { estimateOffset, normalizePlaybackRate, normalizeTrackPath } from "../models/deck-state.mjs";
+import { estimateOffset, expectedEndAt as computeExpectedEndAt, normalizePlaybackRate, normalizeTrackPath } from "../models/deck-state.mjs";
 
 const MIGRATION_VERSION = 6;
 let migrationInProgress = false;
@@ -88,14 +88,24 @@ export function migrateDeckStateValue(raw, library) {
   const previousPath = normalizeTrackPath(deck.trackPath);
   const nextPath = track ? normalizeTrackPath(track.path) : previousPath;
   const sameMediaIdentity = Boolean(track && previousPath && nextPath && previousPath === nextPath);
+  const deckDuration = normalizeDuration(deck.duration);
+  const trackDuration = normalizeDuration(track?.duration);
   const duration = sameMediaIdentity
-    ? (normalizeDuration(track?.duration) ?? normalizeDuration(deck.duration))
-    : normalizeDuration(track?.duration);
-  const expectedEndAt = sameMediaIdentity ? normalizeTimestamp(deck.expectedEndAt) : null;
+    ? (trackDuration ?? deckDuration)
+    : trackDuration;
   const now = getSharedNow();
+  const startedAt = normalizeTimestamp(deck.startedAt);
+  const playbackRate = normalizePlaybackRate(deck.playbackRate);
+  const offset = Math.max(0, Number(deck.offset ?? 0) || 0);
+  const durationChanged = sameMediaIdentity && duration !== null && duration !== deckDuration;
+  const expectedEndAt = !sameMediaIdentity
+    ? null
+    : (durationChanged
+      ? (status === "playing" && startedAt ? computeExpectedEndAt({ ...deck, status, startedAt, offset, playbackRate }, duration, now) : null)
+      : normalizeTimestamp(deck.expectedEndAt));
   const expired = (status === "playing" && (!track || !nextPath || Boolean(deck.lidOpen)
-    || (previousPath && !sameMediaIdentity) || !normalizeTimestamp(deck.startedAt)
-    || (expectedEndAt && expectedEndAt <= now) || (duration && estimateOffset(deck, now) >= duration)))
+    || (previousPath && !sameMediaIdentity) || !startedAt
+    || (!durationChanged && expectedEndAt && expectedEndAt <= now) || (duration && estimateOffset({ ...deck, status, startedAt, offset, playbackRate }, now) >= duration)))
     || (status === "paused" && (!track || !nextPath || (previousPath && !sameMediaIdentity)));
   return {
     ...deck,
@@ -110,10 +120,10 @@ export function migrateDeckStateValue(raw, library) {
     cassetteId: deck.cassetteId ? String(deck.cassetteId) : null,
     trackId: deck.trackId ? String(deck.trackId) : null,
     trackPath: nextPath,
-    startedAt: expired ? null : normalizeTimestamp(deck.startedAt),
+    startedAt: expired ? null : startedAt,
     pausedAt: expired ? null : normalizeTimestamp(deck.pausedAt),
-    offset: expired ? 0 : Math.max(0, Number(deck.offset ?? 0) || 0),
-    playbackRate: normalizePlaybackRate(deck.playbackRate),
+    offset: expired ? 0 : offset,
+    playbackRate,
     duration,
     expectedEndAt: expired ? null : expectedEndAt,
     volume: Math.min(1, Math.max(0, Number(deck.volume ?? 0.8) || 0)),

@@ -70,7 +70,14 @@ beforeEach(() => {
     paused = true;
     currentTime = 0;
     duration = 60;
-    play() { media = this; this.paused = false; return startPlayback(); }
+    play() {
+      media = this;
+      const result = startPlayback();
+      return Promise.resolve(result).then((value) => {
+        this.paused = false;
+        return value;
+      });
+    }
     pause() { this.paused = true; }
     removeAttribute() {}
     load() {}
@@ -451,4 +458,277 @@ test("SyncService refreshAuthority uses live deckState under concurrency and end
   assert.equal(SyncService.getStatus().scheduledEnd.playbackSeq, 99);
   assert.equal(SyncService.getStatus().scheduledEnd.expectedEndAt, now + 150000);
   assert.equal(broadcasted.length, 0);
+});
+
+test("missed Volume and effects changes converge via state recovery without restarting audio", async t => {
+  game.user = player;
+  let playCalls = 0;
+  startPlayback = () => { playCalls += 1; return Promise.resolve(); };
+  const refreshEffects = t.mock.method(NativeAudioHandle.prototype, "refreshEffects");
+
+  await AudioEngine.applyTransportCommand(buildCommandFromDeckState(values.deckState, { action: "play" }));
+  assert.equal(playCalls, 1);
+  assert.equal(AudioEngine.getRuntimeState().volume, 0.42);
+
+  values.deckState = state({ seq: 5, revision: 5, volume: 0.2 });
+  AudioEngine.scheduleStateRecovery(values.deckState);
+  assert.equal(timers.size, 1);
+  await nextTimer();
+  assert.equal(playCalls, 1);
+  assert.equal(AudioEngine.getRuntimeState().volume, 0.12);
+
+  await AudioEngine.applyTransportCommand({
+    ...buildCommandFromDeckState(values.deckState),
+    commandId: "unchanged-pulse",
+    action: "sync"
+  });
+  assert.equal(refreshEffects.mock.callCount(), 0);
+
+  values.effectsEnabled = false;
+  values.deckState = state({ seq: 6, revision: 6, volume: 0.7, offset: 18, startedAt: now, playbackRate: 1 });
+  AudioEngine.scheduleStateRecovery(values.deckState);
+  assert.equal(timers.size, 1);
+  await nextTimer();
+  assert.equal(playCalls, 1);
+  assert.equal(refreshEffects.mock.callCount(), 1);
+  assert.equal(AudioEngine.getRuntimeState().volume, 0.7);
+  assert.equal(media.playbackRate, 1);
+
+  await AudioEngine.applyTransportCommand({
+    ...buildCommandFromDeckState(values.deckState),
+    commandId: "post-effects-pulse",
+    action: "sync"
+  });
+  assert.equal(refreshEffects.mock.callCount(), 1);
+});
+
+test("pending sync volume update persists across refreshPersonalVolume", async () => {
+  const initial = {
+    ...buildCommandFromDeckState(state({ seq: 10, playbackSeq: 10, revision: 10, startedAt: now + 500, volume: 0.8 }), {
+      action: "seek",
+      transportDelayMs: 500,
+      suppressClick: true
+    }),
+    anchorAt: now + 500
+  };
+  const pending = AudioEngine.applyTransportCommand(initial);
+
+  const volumeSync = await AudioEngine.applyTransportCommand({
+    ...initial,
+    commandId: "pending-sync-vol",
+    action: "sync",
+    seq: 11,
+    revision: 11,
+    volume: 0.2
+  });
+  assert.equal(volumeSync.ignored, true);
+
+  values.personalMute = true;
+  AudioEngine.refreshPersonalVolume();
+  values.personalMute = false;
+  const restored = AudioEngine.refreshPersonalVolume();
+  assert.equal(restored.volume, 0.12);
+
+  game.time.serverTime += 500;
+  await nextTimer();
+  await pending;
+  assert.equal(AudioEngine.getRuntimeState().volume, 0.12);
+});
+
+test("missed Play B followed by Pause B stops mismatched active handle A", async () => {
+  game.user = player;
+  values.library.cassettes[0].tracks.push({ id: "two", path: "b.mp3", duration: 60 });
+  await AudioEngine.applyTransportCommand(buildCommandFromDeckState(values.deckState, { action: "play" }));
+  assert.equal(AudioEngine.getRuntimeState().playing, true);
+  assert.equal(AudioEngine.getRuntimeState().path, "a.mp3");
+
+  values.deckState = state({
+    seq: 6,
+    playbackSeq: 6,
+    revision: 6,
+    trackId: "two",
+    trackPath: "b.mp3",
+    status: "paused",
+    offset: 5,
+    startedAt: null,
+    pausedAt: now
+  });
+  AudioEngine.scheduleStateRecovery(values.deckState);
+  await nextTimer();
+  assert.equal(AudioEngine.getRuntimeState().playing, false);
+});
+
+test("GM handoff does not restart same track whereas new track on same file restarts", async () => {
+  game.user = player;
+  let playCalls = 0;
+  startPlayback = () => { playCalls += 1; return Promise.resolve(); };
+  values.library = {
+    revision: 2,
+    cassettes: [{
+      id: "tape",
+      effects: { preset: "clean" },
+      tracks: [
+        { id: "one", path: "shared.mp3", duration: 60 },
+        { id: "two", path: "shared.mp3", duration: 60 }
+      ]
+    }]
+  };
+  values.deckState = state({
+    seq: 4,
+    playbackSeq: 4,
+    authorityEpoch: 1,
+    trackId: "one",
+    trackPath: "shared.mp3",
+    offset: 0,
+    startedAt: now - 5000,
+    playbackRate: 1
+  });
+  await AudioEngine.applyTransportCommand(buildCommandFromDeckState(values.deckState, { action: "play" }));
+  assert.equal(playCalls, 1);
+
+  media.currentTime = 5.3;
+  values.deckState = state({
+    seq: 5,
+    revision: 5,
+    playbackSeq: 4,
+    authorityEpoch: 2,
+    trackId: "one",
+    trackPath: "shared.mp3",
+    offset: 0,
+    startedAt: now - 5000,
+    playbackRate: 1
+  });
+  await AudioEngine.applyTransportCommand(buildCommandFromDeckState(values.deckState));
+  assert.equal(playCalls, 1);
+
+  values.deckState = state({
+    seq: 6,
+    revision: 6,
+    playbackSeq: 5,
+    authorityEpoch: 2,
+    trackId: "two",
+    trackPath: "shared.mp3",
+    offset: 0,
+    startedAt: now - 5000,
+    playbackRate: 1
+  });
+  await AudioEngine.applyTransportCommand(buildCommandFromDeckState(values.deckState));
+  assert.equal(playCalls, 2);
+  assert.equal(media.currentTime, 5);
+
+  media.dispatchEvent(new Event("ended"));
+  const ended = events.findLast(event => event.name === HOOKS.audioTrackEnded).payload;
+  assert.deepEqual([ended.trackId, ended.playbackSeq], ["two", 5]);
+});
+
+test("migration recalculates expectedEndAt when library track duration grew", () => {
+  const library = {
+    revision: 1,
+    cassettes: [{ id: "tape", tracks: [{ id: "one", path: "a.mp3", duration: 200 }] }]
+  };
+  const extended = migrateDeckStateValue({
+    cassetteId: "tape",
+    trackId: "one",
+    trackPath: "a.mp3",
+    duration: 40,
+    expectedEndAt: now - 10000,
+    startedAt: now - 50000,
+    offset: 0,
+    playbackRate: 1,
+    status: "playing"
+  }, library);
+  assert.equal(extended.status, "playing");
+  assert.equal(extended.duration, 200);
+  assert.equal(extended.expectedEndAt, now + 150000);
+
+  const trulyEnded = migrateDeckStateValue({
+    cassetteId: "tape",
+    trackId: "one",
+    trackPath: "a.mp3",
+    duration: 100,
+    expectedEndAt: now - 1000,
+    startedAt: now - 80000,
+    offset: 150,
+    playbackRate: 1,
+    status: "playing"
+  }, library);
+  assert.equal(trulyEnded.status, "stopped");
+  assert.equal(trulyEnded.offset, 0);
+});
+
+test("requestSync propagates local errors, authority switches, and rejects stale responses", async () => {
+  game.user = player;
+  const blocked = Object.assign(new Error("blocked"), { name: "NotAllowedError" });
+  startPlayback = () => Promise.reject(blocked);
+  channel.executeAsUser = async () => ({
+    ok: true,
+    serverNow: now,
+    deckState: state(),
+    command: buildCommandFromDeckState(state())
+  });
+
+  const failedApply = await CassetteSocket.requestSync({ reason: "test" });
+  assert.equal(failedApply.ok, false);
+  assert.equal(failedApply.reason, "autoplay blocked");
+
+  startPlayback = () => Promise.resolve();
+  channel.executeAsUser = async () => {
+    game.users.activeGM = assistant;
+    return { ok: true, serverNow: now, deckState: state(), command: buildCommandFromDeckState(state()) };
+  };
+  const switched = await CassetteSocket.requestSync({ reason: "test" });
+  assert.equal(switched.ok, false);
+  assert.equal(switched.code, "AUTHORITY_CHANGED");
+  delete game.users.activeGM;
+
+  values.deckState = state({ status: "paused", seq: 5, playbackSeq: 5, revision: 5, startedAt: null, pausedAt: now });
+  channel.executeAsUser = async () => ({
+    ok: true,
+    serverNow: now,
+    deckState: state({ seq: 4, playbackSeq: 4, revision: 4 }),
+    command: buildCommandFromDeckState(state({ seq: 4, playbackSeq: 4, revision: 4, status: "playing" }))
+  });
+  const stale = await CassetteSocket.requestSync({ reason: "test" });
+  assert.equal(stale.ok, false);
+  assert.equal(stale.code, "STALE_SYNC");
+  assert.equal(AudioEngine.getRuntimeState().playing, false);
+  delete channel.executeAsUser;
+});
+
+test("SyncService retries after temporary authority claim failure and cancels on authority loss", async t => {
+  values.deckState = state({ authorityUserId: "old-gm" });
+  const baseSet = game.settings.set;
+  let shouldFail = true;
+  t.mock.method(game.settings, "set", async (moduleId, key, val) => {
+    if (shouldFail && key === "deckState") throw new Error("temporary write error");
+    return baseSet(moduleId, key, val);
+  });
+
+  SyncService.start();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(SyncService.getStatus().gmPulseActive, false);
+  assert.equal(timers.size, 1);
+  assert.equal([...timers][0].delay, 1500);
+
+  shouldFail = false;
+  await nextTimer();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(SyncService.getStatus().gmPulseActive, true);
+  assert.equal(SyncService.getStatus().endTimerActive, true);
+  assert.equal(SyncService.getStatus().scheduledEnd.expectedEndAt, state().expectedEndAt);
+
+  SyncService.stop();
+  timers.clear();
+  intervals.clear();
+  values.deckState = state({ authorityUserId: "old-gm" });
+  shouldFail = true;
+
+  SyncService.start();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(timers.size, 1);
+
+  game.users.activeGM = assistant;
+  await SyncService.refreshAuthority({ reason: "lost-authority" });
+  assert.equal(timers.size, 0);
+  delete game.users.activeGM;
 });

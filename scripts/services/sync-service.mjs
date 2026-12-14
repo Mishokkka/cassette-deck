@@ -18,6 +18,8 @@ export class SyncService {
   static #gmPulseTimer = null;
   static #endTimer = null;
   static #started = false;
+  static #claimRetryTimer = null;
+  static #claimRetryAttempt = 0;
   static #lastPulseAt = null;
   static #lastRequestAt = null;
   static #lastPulseResult = null;
@@ -37,11 +39,14 @@ export class SyncService {
     this.#lastAuthorityUserId = null;
     this.#claimGeneration++;
     this.#authorityReady = false;
+    this.#claimRetryAttempt = 0;
     this.#endDeferrals = 0;
     this.#lastObservedRuntimeTime = null;
     if (this.#gmPulseTimer) window.clearInterval(this.#gmPulseTimer);
     if (this.#endTimer) window.clearTimeout(this.#endTimer);
     if (this.#initialSyncTimer) window.clearTimeout(this.#initialSyncTimer);
+    if (this.#claimRetryTimer) window.clearTimeout(this.#claimRetryTimer);
+    this.#claimRetryTimer = null;
     this.#initialSyncTimer = null;
     this.#gmPulseTimer = null;
     this.#endTimer = null;
@@ -57,20 +62,39 @@ export class SyncService {
     this.#lastAuthorityUserId = id;
     const generation = ++this.#claimGeneration;
     this.#authorityReady = false;
+    if (this.#claimRetryTimer !== null) {
+      window.clearTimeout(this.#claimRetryTimer);
+      this.#claimRetryTimer = null;
+    }
     this.restartPulseTimer();
     this.#scheduleNaturalEnd({});
-    if (!AuthorityService.isLocalAuthority) return;
+    if (!AuthorityService.isLocalAuthority) {
+      this.#claimRetryAttempt = 0;
+      return;
+    }
     try {
       const result = await ensureAuthorityState({ reason });
       if (!this.#started || generation !== this.#claimGeneration || !AuthorityService.isLocalAuthority) return;
       this.#authorityReady = true;
+      this.#claimRetryAttempt = 0;
       this.#scheduleNaturalEndWithCache(getDeckState());
       this.#startGmPulse();
       if (result?.command && compareCommandOrder(result.command, getDeckState()) >= 0) {
         await CassetteSocket.broadcastTransportCommand(result.command);
       }
     } catch (error) {
-      if (generation === this.#claimGeneration) this.#lastAuthorityUserId = null;
+      if (generation === this.#claimGeneration) {
+        this.#lastAuthorityUserId = null;
+        if (this.#started && AuthorityService.isLocalAuthority) {
+          const delay = Math.min(15_000, 1500 * (2 ** this.#claimRetryAttempt));
+          this.#claimRetryAttempt = Math.min(4, this.#claimRetryAttempt + 1);
+          this.#claimRetryTimer = window.setTimeout(() => {
+            this.#claimRetryTimer = null;
+            if (!this.#started || generation !== this.#claimGeneration || !AuthorityService.isLocalAuthority) return;
+            void this.refreshAuthority({ reason: "claim-retry" });
+          }, delay);
+        }
+      }
       logger.warn("Authority claim failed.", error);
     }
   }
@@ -82,7 +106,13 @@ export class SyncService {
   }
 
   static handleDeckStateChanged(deckState = {}) {
-    if (!this.#authorityReady || !AuthorityService.isLocalAuthority) return;
+    if (!AuthorityService.isLocalAuthority) return;
+    if (!this.#authorityReady) {
+      if (this.#started && this.#claimRetryTimer !== null && deckState?.authorityUserId === AuthorityService.authorityUserId) {
+        void this.refreshAuthority({ reason: "deck-state-recovery" });
+      }
+      return;
+    }
     this.#scheduleNaturalEndWithCache(deckState);
   }
 
