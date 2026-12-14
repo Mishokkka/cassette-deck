@@ -8,7 +8,7 @@ import { normalizeTrack } from "../scripts/models/cassette.mjs";
 import { canonicalizeLocalPath, isSafeAudioPath } from "../scripts/models/validators.mjs";
 import { normalizeTimestamp, resolveFoundryAssetPath } from "../scripts/core/utils.mjs";
 import { withTrackSnapshot } from "../scripts/models/deck-state.mjs";
-import { gmCommitSync, gmHandleTransportRequest, gmReconcileDeckStateWithLibrary } from "../scripts/services/deck-service.mjs";
+import { ensureAuthorityState, gmHandleTransportRequest, gmReconcileDeckStateWithLibrary } from "../scripts/services/deck-service.mjs";
 import { SyncService } from "../scripts/services/sync-service.mjs";
 import { PreloadService } from "../scripts/services/preload-service.mjs";
 
@@ -68,9 +68,10 @@ test("encoded local filenames survive validation and route escaping", () => {
   assert.equal(canonicalizeLocalPath("   "), null);
 });
 
-test("concurrent sync writes serialize and recover from rejected requests", async () => {
+test("concurrent transport writes serialize and recover from rejected requests", async () => {
   values.deckState = playing();
-  const results = await Promise.allSettled([gmCommitSync(), gmCommitSync({ requesterId: "missing" }), gmCommitSync()]);
+  const volume = requesterId => gmHandleTransportRequest({ action: "volume", volume: 0.6, requesterId });
+  const results = await Promise.allSettled([volume(gm.id), volume("missing"), volume(gm.id)]);
   assert.equal(results[1].status, "rejected");
   assert.deepEqual([results[0], results[2]].map(({ value }) => [value.command.seq, value.command.revision]), [[5, 7], [6, 8]]);
 });
@@ -86,7 +87,7 @@ test("next track cannot inherit short media duration or deadline", async () => {
 
 test("effects sync snapshots old rate and preserves a future shuttle anchor", async () => {
   values.deckState = { ...playing(), startedAt: Date.now() - 2000 };
-  await gmCommitSync();
+  await ensureAuthorityState({ force: true });
   values.effectsEnabled = false;
   const result = await gmReconcileDeckStateWithLibrary();
   assert.ok(result.deckState.offset >= 1.6 && result.deckState.offset < 1.9);
@@ -186,6 +187,7 @@ test("migration clears stale duration and expectedEndAt when trackPath changes",
     trackId: "two",
     trackPath: "long.mp3",
     duration: 42,
+    startedAt: Date.now(),
     expectedEndAt: 9999999999999,
     status: "playing"
   }, values.library);
@@ -366,7 +368,7 @@ test("small cached metadata corrections survive world-state sync and authority r
   }
 });
 
-test("sync pulse clears one-shot forceRefreshEffects flag inherited from state.command", async () => {
+test("sync pulse never inherits one-shot forceRefreshEffects", async () => {
   const prevUsers = game.users;
   const prevModules = game.modules;
   const prevSocketlib = globalThis.socketlib;
@@ -387,14 +389,10 @@ test("sync pulse clears one-shot forceRefreshEffects flag inherited from state.c
     registerModule: () => ({
       register: (name, fn) => handlers.set(name, fn),
       executeAsUser: async () => ({ ok: true }),
-      executeForOthers: async () => ({ ok: true })
+      executeForOthers: async (_, pulse) => emittedCommands.push(pulse)
     })
   };
-  globalThis.Hooks = {
-    callAll: (name, payload) => {
-      if (name === "cassetteDeck.transportCommandReceived") emittedCommands.push(payload);
-    }
-  };
+  globalThis.Hooks = { callAll() {} };
   globalThis.ui = { notifications: { warn: () => {}, info: () => {}, error: () => {} } };
   globalThis.Audio = class extends EventTarget {
     paused = true;
@@ -408,10 +406,6 @@ test("sync pulse clears one-shot forceRefreshEffects flag inherited from state.c
   const { CassetteSocket } = await import(`../scripts/core/socket.mjs?pulse=${Date.now()}`);
   try {
     assert.equal(CassetteSocket.init(), true);
-    await handlers.get("gmIssueSession").call(
-      { socketdata: { userId: player.id } },
-      { requestedUserId: player.id, requestId: "req-pulse" }
-    );
     values.deckState = {
       ...playing(),
       seq: 90,

@@ -2,7 +2,7 @@ import { SETTINGS, TEMPLATES } from "../core/constants.mjs";
 import { canOpenWidget } from "../core/permissions.mjs";
 import { CassetteSocket } from "../core/socket.mjs";
 import { getDeckState, getSetting, getWidgetState, setSetting, updateWidgetState } from "../core/settings.mjs";
-import { clampOffset, estimateOffset } from "../models/deck-state.mjs";
+import { clampOffset, estimateOffset, normalizeTrackPath } from "../models/deck-state.mjs";
 import { normalizeDuration } from "../core/utils.mjs";
 import { AudioEngine } from "../services/audio-engine.mjs";
 import { openLibraryApp } from "./cassette-library-app.mjs";
@@ -18,6 +18,7 @@ import { WidgetResizeController } from "./widget/widget-resize-controller.mjs";
 import { WidgetCalibrationController } from "./widget/widget-calibration-controller.mjs";
 import { WidgetActionController } from "./widget/widget-action-controller.mjs";
 import {
+  isShuttling,
   effectiveDeckStateFromRuntime,
   formatTime,
   fixedTimeLabel,
@@ -525,7 +526,10 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     const duration = normalizeDuration(deckState.duration)
       ?? PreloadService.getCachedDuration(deckState.trackPath)
       ?? normalizeDuration(runtime?.duration);
-    const offset = clampOffset(estimateOffset(deckState), duration);
+    const useRuntime = deckState.status === "playing" && runtime.playing && !isShuttling(runtime.command)
+      && normalizeDuration(runtime.duration) > 0
+      && normalizeTrackPath(runtime.path) === normalizeTrackPath(deckState.trackPath);
+    const offset = useRuntime ? clampOffset(runtime.currentTime, duration) : clampOffset(estimateOffset(deckState), duration);
 
     this.#updateTimeSlots("current", formatTime(offset));
     this.#updateTimeSlots("duration", formatTime(duration));

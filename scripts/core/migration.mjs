@@ -1,12 +1,12 @@
-import { normalizeDuration, normalizeTimestamp } from "./utils.mjs";
+import { getSharedNow, normalizeDuration, normalizeTimestamp } from "./utils.mjs";
 import { DEFAULT_DECK_STATE, DEFAULT_LIBRARY, DEFAULT_PERMISSIONS, DEFAULT_WIDGET_STATE, SCHEMA_VERSIONS, SETTINGS } from "./constants.mjs";
 import { logger } from "./logger.mjs";
 import { getSetting, setSetting } from "./settings.mjs";
 import { AuthorityService } from "./authority.mjs";
 import { normalizeCassette } from "../models/cassette.mjs";
-import { normalizePlaybackRate, normalizeTrackPath } from "../models/deck-state.mjs";
+import { estimateOffset, normalizePlaybackRate, normalizeTrackPath } from "../models/deck-state.mjs";
 
-const MIGRATION_VERSION = 5;
+const MIGRATION_VERSION = 6;
 let migrationInProgress = false;
 
 export function isMigrationInProgress() {
@@ -81,6 +81,7 @@ function migrateLibraryValue(raw) {
 
 export function migrateDeckStateValue(raw, library) {
   const deck = foundry.utils.mergeObject(deepClone(DEFAULT_DECK_STATE), raw ?? {}, { inplace: false });
+  delete deck.command;
   const status = ["idle", "playing", "paused", "stopped"].includes(String(deck.status)) ? String(deck.status) : "idle";
   const cassette = library?.cassettes?.find?.((item) => item.id === deck.cassetteId) ?? null;
   const track = cassette?.tracks?.find?.((item) => item.id === deck.trackId) ?? null;
@@ -91,6 +92,11 @@ export function migrateDeckStateValue(raw, library) {
     ? (normalizeDuration(track?.duration) ?? normalizeDuration(deck.duration))
     : normalizeDuration(track?.duration);
   const expectedEndAt = sameMediaIdentity ? normalizeTimestamp(deck.expectedEndAt) : null;
+  const now = getSharedNow();
+  const expired = (status === "playing" && (!track || !nextPath || Boolean(deck.lidOpen)
+    || (previousPath && !sameMediaIdentity) || !normalizeTimestamp(deck.startedAt)
+    || (expectedEndAt && expectedEndAt <= now) || (duration && estimateOffset(deck, now) >= duration)))
+    || (status === "paused" && (!track || !nextPath || (previousPath && !sameMediaIdentity)));
   return {
     ...deck,
     schemaVersion: SCHEMA_VERSIONS.deckState,
@@ -100,17 +106,16 @@ export function migrateDeckStateValue(raw, library) {
     authorityEpoch: Math.max(0, Number(deck.authorityEpoch ?? 0) || 0),
     authorityUserId: deck.authorityUserId ? String(deck.authorityUserId) : null,
     authorityHeartbeatAt: normalizeTimestamp(deck.authorityHeartbeatAt),
-    command: deck.command && typeof deck.command === "object" ? deck.command : null,
-    status,
+    status: expired ? "stopped" : status,
     cassetteId: deck.cassetteId ? String(deck.cassetteId) : null,
     trackId: deck.trackId ? String(deck.trackId) : null,
     trackPath: nextPath,
-    startedAt: normalizeTimestamp(deck.startedAt),
-    pausedAt: normalizeTimestamp(deck.pausedAt),
-    offset: Math.max(0, Number(deck.offset ?? 0) || 0),
+    startedAt: expired ? null : normalizeTimestamp(deck.startedAt),
+    pausedAt: expired ? null : normalizeTimestamp(deck.pausedAt),
+    offset: expired ? 0 : Math.max(0, Number(deck.offset ?? 0) || 0),
     playbackRate: normalizePlaybackRate(deck.playbackRate),
     duration,
-    expectedEndAt,
+    expectedEndAt: expired ? null : expectedEndAt,
     volume: Math.min(1, Math.max(0, Number(deck.volume ?? 0.8) || 0)),
     lidOpen: Boolean(deck.lidOpen)
   };
@@ -142,15 +147,21 @@ export async function runMigrations() {
   migrationInProgress = true;
   try {
     const installedVersion = Math.max(0, Number(getSetting(SETTINGS.migrationVersion) ?? 0) || 0);
+    const existingBackup = getSetting(SETTINGS.migrationBackup);
+    const hasAnyBackup = Boolean(existingBackup && typeof existingBackup === "object" && Object.keys(existingBackup).length > 0);
+    const hasCurrentBackup = Number(existingBackup?.targetVersion) === MIGRATION_VERSION
+      && Number(existingBackup?.fromVersion) === installedVersion;
     if (installedVersion >= MIGRATION_VERSION) {
+      if (installedVersion === MIGRATION_VERSION && hasAnyBackup) await setSetting(SETTINGS.migrationBackup, {});
       logger.log(`Migration already current at version ${installedVersion}.`);
       return { ok: true, changed, migrationVersion: installedVersion, current: true };
     }
 
-    if (installedVersion < MIGRATION_VERSION) {
+    if (!hasCurrentBackup) {
       await setSetting(SETTINGS.migrationBackup, {
         createdAt: Date.now(),
         fromVersion: installedVersion,
+        targetVersion: MIGRATION_VERSION,
         library: deepClone(getSetting(SETTINGS.library)),
         deckState: deepClone(getSetting(SETTINGS.deckState)),
         permissions: deepClone(getSetting(SETTINGS.permissions))
@@ -161,10 +172,9 @@ export async function runMigrations() {
     changed = await maybeSet(SETTINGS.library, library, "library") || changed;
     changed = await maybeSet(SETTINGS.deckState, migrateDeckStateValue(getSetting(SETTINGS.deckState), library), "deck state") || changed;
     changed = await maybeSet(SETTINGS.permissions, migratePermissionsValue(getSetting(SETTINGS.permissions)), "permissions") || changed;
-    if (installedVersion !== MIGRATION_VERSION) {
-      await setSetting(SETTINGS.migrationVersion, MIGRATION_VERSION);
-      changed = true;
-    }
+    await setSetting(SETTINGS.migrationVersion, MIGRATION_VERSION);
+    await setSetting(SETTINGS.migrationBackup, {});
+    changed = true;
 
     logger.log(`Migration check complete. Changed: ${changed ? "yes" : "no"}.`);
     return { ok: true, changed, migrationVersion: MIGRATION_VERSION };

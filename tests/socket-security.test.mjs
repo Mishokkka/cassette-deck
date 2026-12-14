@@ -1,6 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs/promises";
 
 function mergeObject(base, source, { inplace = true } = {}) {
   const target = inplace ? base : structuredClone(base);
@@ -14,7 +13,7 @@ function mergeObject(base, source, { inplace = true } = {}) {
   return target;
 }
 
-test("socket session issuance is bound to socketlib caller identity without secure-context crypto", async () => {
+test("socket RPCs use only socketlib identity and target the elected GM", async () => {
   globalThis.window = globalThis;
   globalThis.Hooks = { callAll: () => {} };
   globalThis.ui = { notifications: { warn: () => {}, error: () => {}, info: () => {} } };
@@ -54,25 +53,16 @@ test("socket session issuance is bound to socketlib caller identity without secu
   const { CassetteSocket } = await import(`../scripts/core/socket.mjs?security=${Date.now()}`);
   assert.equal(CassetteSocket.init(), true);
 
-  const issueSession = handlers.get("gmIssueSession");
-  assert.equal(typeof issueSession, "function");
-  await assert.rejects(
-    issueSession.call({ socketdata: { userId: attacker.id } }, { requestedUserId: player.id, requestId: "req-1" }),
-    (error) => error?.code === "SESSION_REQUESTER_MISMATCH"
-  );
-  assert.equal(deliveries.length, 0);
-
-  await issueSession.call({ socketdata: { userId: player.id } }, { requestedUserId: player.id, requestId: "req-2" });
-  const delivery = deliveries.find((entry) => entry.name === "clientReceiveSession" && entry.userId === player.id);
-  assert.ok(delivery?.payload?.token);
-
-  const ping = handlers.get("gmPing");
-  assert.throws(
-    () => ping.call({ socketdata: { userId: attacker.id } }, { sessionToken: delivery.payload.token }),
-    (error) => error?.code === "SESSION_CALLER_MISMATCH"
-  );
-
-  const source = await fs.readFile(new URL("../scripts/core/socket.mjs", import.meta.url), "utf8");
-  assert.match(source, /socketdata\?\.userId/);
-  assert.doesNotMatch(source, /crypto\.subtle|crypto\.randomUUID|crypto\.getRandomValues|isSecureContext/);
+  assert.equal(handlers.has("gmIssueSession"), false);
+  assert.equal(handlers.has("clientReceiveSession"), false);
+  const context = { socketdata: { userId: attacker.id } };
+  assert.equal((await handlers.get("gmPing").call(context, { requesterId: gm.id })).requesterId, attacker.id);
+  assert.equal((await handlers.get("gmPing")({ requesterId: gm.id })).code, "PERMISSION_DENIED");
+  assert.equal((await handlers.get("gmWriteLibrary").call(context, { requesterId: gm.id })).code, "GM_ONLY");
+  for (const handler of ["clientApplyTransport", "clientApplySyncPulse"]) {
+    assert.equal((await handlers.get(handler).call(context, { authorityUserId: gm.id })).ok, false);
+  }
+  game.user = player;
+  await CassetteSocket.pingGM();
+  assert.deepEqual(deliveries, [{ name: "gmPing", userId: gm.id, payload: {} }]);
 });

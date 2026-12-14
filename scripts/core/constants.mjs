@@ -14,7 +14,6 @@ export const TEMPLATES = {
 export const SETTINGS = {
   debug: "debug",
   autoOpenWidget: "autoOpenWidget",
-  audioEngine: "audioEngine",
   autoSyncOnReady: "autoSyncOnReady",
   syncPulseInterval: "syncPulseInterval",
   effectsEnabled: "effectsEnabled",
@@ -26,7 +25,6 @@ export const SETTINGS = {
   preloadNextTrack: "preloadNextTrack",
   preloadMaxEntries: "preloadMaxEntries",
   preloadConcurrency: "preloadConcurrency",
-  widgetSkin: "widgetSkin",
   widgetState: "widgetState",
   playerLayoutOverride: "playerLayoutOverride",
   library: "library",
@@ -46,14 +44,14 @@ export const SOCKETS = {
   gmWriteLibrary: "gmWriteLibrary",
   clientApplyTransport: "clientApplyTransport",
   clientApplySyncPulse: "clientApplySyncPulse",
-  gmIssueSession: "gmIssueSession",
-  clientReceiveSession: "clientReceiveSession"
 };
 
 export const HOOKS = {
   libraryChanged: "cassetteDeck.libraryChanged",
   deckStateChanged: "cassetteDeck.deckStateChanged",
   permissionsChanged: "cassetteDeck.permissionsChanged",
+  layoutOverrideChanged: "cassetteDeck.layoutOverrideChanged",
+  syncPulseIntervalChanged: "cassetteDeck.syncPulseIntervalChanged",
   widgetStateChanged: "cassetteDeck.widgetStateChanged",
   effectsEnabledChanged: "cassetteDeck.effectsEnabledChanged",
   trackDurationKnown: "cassetteDeck.trackDurationKnown",
@@ -111,7 +109,6 @@ export const DEFAULT_DECK_STATE = Object.freeze({
   authorityEpoch: 0,
   authorityUserId: null,
   authorityHeartbeatAt: null,
-  command: null,
   status: "idle",
   cassetteId: null,
   trackId: null,

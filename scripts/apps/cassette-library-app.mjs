@@ -533,33 +533,22 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
     return clone;
   }
 
-  async #browseFile(type, selector) {
-    const input = this.element.querySelector(selector);
-    if (!input) return;
-
-    new FilePicker({
-      type,
-      current: input.value || "",
-      callback: (path) => {
-        input.value = path;
-        input.dispatchEvent(new Event("change", { bubbles: true }));
-      }
-    }).render(true);
-  }
-
   async #browseTrackAudio(row) {
     if (!row) return;
     const input = row.querySelector("[data-track-field='path']");
     if (!input) return;
 
-    new FilePicker({
+    const picker = foundry.applications?.apps?.FilePicker;
+    const FilePickerClass = picker?.implementation ?? picker ?? globalThis.FilePicker;
+    if (!FilePickerClass) return ui.notifications.warn("Cassette Deck: FilePicker недоступен.");
+    new FilePickerClass({
       type: "audio",
       current: input.value || "",
       callback: (path) => {
         input.value = path;
         input.dispatchEvent(new Event("change", { bubbles: true }));
       }
-    }).render(true);
+    }).render(picker ? { force: true } : true);
   }
 }
 
@@ -571,7 +560,7 @@ function collectFoundryFonts() {
     found.push({ id: value, label: String(label || family || value), family: String(family || value) });
   };
 
-  const fontConfig = globalThis.FontConfig;
+  const fontConfig = foundry.applications?.settings?.menus?.FontConfig ?? globalThis.FontConfig;
   try {
     const available = fontConfig?.getAvailableFonts?.();
     if (available instanceof Map) {

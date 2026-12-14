@@ -1,5 +1,6 @@
-import { normalizeDuration, normalizeTimestamp } from "../core/utils.mjs";
-import { expectedEndAt as computeEnd, normalizeTrackPath } from "../models/deck-state.mjs";
+import { AudioEngine } from "./audio-engine.mjs";
+import { getSharedNow, normalizeDuration, normalizeTimestamp } from "../core/utils.mjs";
+import { compareCommandOrder, expectedEndAt as computeEnd, normalizePlaybackRate, normalizeTrackPath } from "../models/deck-state.mjs";
 import { PreloadService } from "./preload-service.mjs";
 import { MODULE_ID, SETTINGS } from "../core/constants.mjs";
 import { logger } from "../core/logger.mjs";
@@ -9,6 +10,11 @@ import { ensureAuthorityState, gmHandleNaturalEnd } from "./deck-service.mjs";
 import { getDeckState } from "../core/settings.mjs";
 
 export class SyncService {
+  static #lastAuthorityUserId = null;
+  static #claimGeneration = 0;
+  static #authorityReady = false;
+  static #endDeferrals = 0;
+  static #lastObservedRuntimeTime = null;
   static #gmPulseTimer = null;
   static #endTimer = null;
   static #started = false;
@@ -27,6 +33,12 @@ export class SyncService {
   }
 
   static stop() {
+    AudioEngine.cancelStateRecovery();
+    this.#lastAuthorityUserId = null;
+    this.#claimGeneration++;
+    this.#authorityReady = false;
+    this.#endDeferrals = 0;
+    this.#lastObservedRuntimeTime = null;
     if (this.#gmPulseTimer) window.clearInterval(this.#gmPulseTimer);
     if (this.#endTimer) window.clearTimeout(this.#endTimer);
     if (this.#initialSyncTimer) window.clearTimeout(this.#initialSyncTimer);
@@ -37,35 +49,46 @@ export class SyncService {
     this.#started = false;
   }
 
-  static refreshAuthority({ reason = "user-activity" } = {}) {
+  static async refreshAuthority({ reason = "user-activity" } = {}) {
     if (!this.#started) return;
-    if (this.#gmPulseTimer) window.clearInterval(this.#gmPulseTimer);
-    this.#gmPulseTimer = null;
-    if (!AuthorityService.isLocalAuthority) {
-      if (this.#endTimer) window.clearTimeout(this.#endTimer);
-      this.#endTimer = null;
-      this.#scheduledEnd = null;
-      return;
+    const id = AuthorityService.authorityUserId;
+    if (id === this.#lastAuthorityUserId && (!AuthorityService.isLocalAuthority || !this.#authorityReady
+      || getDeckState().authorityUserId === id)) return;
+    this.#lastAuthorityUserId = id;
+    const generation = ++this.#claimGeneration;
+    this.#authorityReady = false;
+    this.restartPulseTimer();
+    this.#scheduleNaturalEnd({});
+    if (!AuthorityService.isLocalAuthority) return;
+    try {
+      const result = await ensureAuthorityState({ reason });
+      if (!this.#started || generation !== this.#claimGeneration || !AuthorityService.isLocalAuthority) return;
+      this.#authorityReady = true;
+      this.#scheduleNaturalEndWithCache(getDeckState());
+      this.#startGmPulse();
+      if (result?.command && compareCommandOrder(result.command, getDeckState()) >= 0) {
+        await CassetteSocket.broadcastTransportCommand(result.command);
+      }
+    } catch (error) {
+      if (generation === this.#claimGeneration) this.#lastAuthorityUserId = null;
+      logger.warn("Authority claim failed.", error);
     }
+  }
 
-    void ensureAuthorityState({ reason }).then((result) => {
-      if (!this.#started || !AuthorityService.isLocalAuthority) return null;
-      this.#scheduleNaturalEndWithCache(result?.deckState ?? getDeckState());
-      if (result?.command) return CassetteSocket.broadcastTransportCommand(result.command);
-      return null;
-    }).catch((error) => logger.warn("Authority claim failed.", error));
-    this.#scheduleNaturalEndWithCache(getDeckState());
-    this.#startGmPulse();
+  static restartPulseTimer() {
+    if (this.#gmPulseTimer !== null) window.clearInterval(this.#gmPulseTimer);
+    this.#gmPulseTimer = null;
+    if (this.#started && this.#authorityReady && AuthorityService.isLocalAuthority) this.#startGmPulse();
   }
 
   static handleDeckStateChanged(deckState = {}) {
-    if (!this.#started || !AuthorityService.isLocalAuthority) return;
+    if (!this.#authorityReady || !AuthorityService.isLocalAuthority) return;
     this.#scheduleNaturalEndWithCache(deckState);
   }
 
   static handleTrackDurationKnown({ path, duration }) {
     duration = normalizeDuration(duration);
-    if (!this.#started || !duration || !path || !AuthorityService.isLocalAuthority) return;
+    if (!this.#authorityReady || !duration || !path || !AuthorityService.isLocalAuthority) return;
     const state = getDeckState();
     if (state.status !== "playing" || normalizeTrackPath(state.trackPath) !== normalizeTrackPath(path)) return;
     PreloadService.recordDuration(state.trackPath, duration);
@@ -99,7 +122,7 @@ export class SyncService {
   }
 
   static async requestSync({ reason = "manual", notify = false } = {}) {
-    this.#lastRequestAt = Date.now();
+    this.#lastRequestAt = getSharedNow();
     const result = await CassetteSocket.requestSync({ reason });
     if (notify) {
       if (result?.ok) ui.notifications?.info?.("Cassette Deck: синхронизация выполнена.");
@@ -110,7 +133,7 @@ export class SyncService {
 
   static async broadcastPulse({ reason = "pulse" } = {}) {
     if (!AuthorityService.isLocalAuthority) return null;
-    this.#lastPulseAt = Date.now();
+    this.#lastPulseAt = getSharedNow();
     this.#lastPulseResult = await CassetteSocket.broadcastCurrentSync({ reason });
     return this.#lastPulseResult;
   }
@@ -163,10 +186,24 @@ export class SyncService {
 
     if (this.#endTimer) window.clearTimeout(this.#endTimer);
     this.#endTimer = null;
-    const delay = Math.max(0, expectedEndAt - Date.now() + 120);
+    const delay = Math.max(0, expectedEndAt - getSharedNow() + 120);
     this.#scheduledEnd = nextSchedule;
-    this.#endTimer = window.setTimeout(async () => {
+    this.#endDeferrals = 0;
+    this.#lastObservedRuntimeTime = null;
+    const finish = async () => {
+      if (this.#scheduledEnd !== nextSchedule || !this.#started || !AuthorityService.isLocalAuthority) return;
       this.#endTimer = null;
+      const runtime = AudioEngine.getRuntimeState();
+      const duration = normalizeDuration(runtime.duration) ?? normalizeDuration(deckState.duration);
+      const remaining = duration !== null && Number.isFinite(runtime.currentTime) ? duration - runtime.currentTime : 0;
+      if (runtime.playing && duration !== null && normalizeTrackPath(runtime.path) === normalizeTrackPath(deckState.trackPath)
+        && remaining > 0 && remaining < 15 && this.#endDeferrals < 2
+        && (!this.#endDeferrals || runtime.currentTime > this.#lastObservedRuntimeTime + 0.05)) {
+        this.#endDeferrals++;
+        this.#lastObservedRuntimeTime = runtime.currentTime;
+        this.#endTimer = window.setTimeout(finish, remaining / normalizePlaybackRate(deckState.playbackRate) * 1000 + 300);
+        return;
+      }
       try {
         const result = await gmHandleNaturalEnd({
           authoritativeTimer: true,
@@ -176,13 +213,14 @@ export class SyncService {
           trackId: deckState.trackId,
           path: deckState.trackPath,
           duration: deckState.duration,
-          endedAt: Date.now()
+          endedAt: getSharedNow()
         });
         if (result?.command && AuthorityService.isLocalAuthority) await CassetteSocket.broadcastTransportCommand(result.command);
       } catch (error) {
         logger.warn("Authoritative natural-end timer failed.", error);
       }
-    }, Math.min(delay, 2_147_000_000));
+    };
+    this.#endTimer = window.setTimeout(finish, Math.min(delay, 2_147_000_000));
   }
 
   static #getPulseIntervalSeconds() {

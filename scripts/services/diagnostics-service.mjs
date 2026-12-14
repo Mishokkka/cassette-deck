@@ -79,6 +79,9 @@ export function getDiagnosticsSummary() {
     deckState,
     selected,
     runtime,
+    serverTime: game.time?.serverTime ?? null,
+    averageLatency: game.time?.averageLatency ?? null,
+    autoplayBlocked: Boolean(runtime.autoplayBlocked),
     preload,
     sync,
     library: {
@@ -87,7 +90,6 @@ export function getDiagnosticsSummary() {
       inspection: libraryInspection
     },
     settings: {
-      audioEngine: safeGetSetting(SETTINGS.audioEngine),
       syncPulseInterval: safeGetSetting(SETTINGS.syncPulseInterval),
       preloadStrategy: safeGetSetting(SETTINGS.preloadStrategy),
       preloadConcurrency: safeGetSetting(SETTINGS.preloadConcurrency),
@@ -143,10 +145,10 @@ function buildQaChecks(summary, library) {
   checks.push(qaCheck(
     "authenticated-socket",
     "Авторизованный transport-канал",
-    socket.ready && socket.rawSocketRegistered !== true ? "pass" : "warn",
-    socket.ready && socket.rawSocketRegistered !== true
-      ? "Команды идут через единый socketlib-канал с сессионной проверкой; небезопасный raw socket отключён."
-      : "Проверь состояние socketlib и отсутствие legacy raw socket."
+    socket.ready ? "pass" : "warn",
+    socket.ready
+      ? "Команды идут через socketlib с проверкой отправителя."
+      : "Проверь состояние socketlib."
   ));
 
   checks.push(qaCheck(

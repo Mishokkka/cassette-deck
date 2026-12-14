@@ -57,7 +57,7 @@ export function registerHooks() {
 
   Hooks.on(HOOKS.deckStateChanged, (deckState) => {
     if (!isMigrationInProgress()) {
-      void CassetteSocket.applyAuthoritativeState(deckState).catch((error) => logger.warn("Authoritative state apply failed.", error));
+      AudioEngine.scheduleStateRecovery(deckState);
       SyncService.handleDeckStateChanged(deckState);
     }
     const widget = getWidget();
@@ -109,12 +109,18 @@ export function registerHooks() {
   });
 
 
-  Hooks.on("updateUser", () => {
+  Hooks.on(HOOKS.layoutOverrideChanged, () => rerenderIfRendered(getWidget()));
+  Hooks.on(HOOKS.syncPulseIntervalChanged, () => SyncService.restartPulseTimer());
+  Hooks.on("userConnected", () => SyncService.refreshAuthority({ reason: "user-connected" }));
+  Hooks.on("deleteUser", () => SyncService.refreshAuthority({ reason: "user-deleted" }));
+  Hooks.on("updateUser", (_user, changes) => {
+    if (!changes || (!("role" in changes) && !("active" in changes))) return;
     SyncService.refreshAuthority({ reason: "user-activity" });
-  });
-
-  Hooks.on("deleteUser", () => {
-    SyncService.refreshAuthority({ reason: "user-deleted" });
+    if ("role" in changes) {
+      Hooks.callAll(HOOKS.permissionsChanged);
+      ui.controls?.render?.({ reset: true });
+      getLibraryApp()?.handleExternalLibraryChange?.();
+    }
   });
 
   logger.log("Hooks registered.");

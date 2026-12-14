@@ -32,30 +32,9 @@
   overflow: visible;
 }
 
-.cd-widget--skin-field {
+.cd-widget--v2 {
   --cd-accent: #d9a441;
   --cd-border: rgba(220, 190, 120, 0.35);
-}
-
-.cd-widget--skin-amber {
-  --cd-accent: #ffb13d;
-  --cd-border: rgba(255, 177, 61, 0.42);
-  --cd-text: #ffe3b0;
-}
-
-.cd-widget--skin-green {
-  --cd-accent: #8fb66d;
-  --cd-border: rgba(143, 182, 109, 0.42);
-  --cd-text: #dfead0;
-}
-
-.cd-widget--skin-steel {
-  --cd-accent: #b6bdc8;
-  --cd-border: rgba(182, 189, 200, 0.38);
-  --cd-text: #e2e5ea;
-}
-
-.cd-widget--v2 {
   width: 100%;
   background: transparent;
   color: var(--cd-text);

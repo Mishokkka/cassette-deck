@@ -80,12 +80,7 @@ test("widget position candidate prefers saved position over volatile render fall
   assert.deepEqual(result, { left: 320, top: 180, source: "saved" });
   assert.equal(resolveWidgetPositionCandidate({ saved: null, volatile: null }), null);
 });
-import { buildTransportButtons, buttonAsset, widgetSkinClass } from "../scripts/apps/widget/widget-context.mjs";
-
-test("widget skin class validates known skins and falls back to field", () => {
-  assert.equal(widgetSkinClass("amber"), "cd-widget--skin-amber");
-  assert.equal(widgetSkinClass("bad-value"), "cd-widget--skin-field");
-});
+import { buildTransportButtons, buttonAsset } from "../scripts/apps/widget/widget-context.mjs";
 
 test("widget transport button builder applies visibility, press state and assets", () => {
   const canvas = { width: 100, height: 100 };
