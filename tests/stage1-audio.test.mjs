@@ -453,3 +453,65 @@ test("stale refreshEffects waiting on resume never re-enables disabled DSP", asy
   handle.destroy();
   await closeSharedAudioContext();
 });
+
+test("late context resume after refreshEffects timeout attaches live DSP", async () => {
+  const handle = new NativeAudioHandle("late-dsp.mp3");
+  await handle.play({ playbackRate: 1, nativeEffects: null });
+  assert.equal(handle.outputState, "direct");
+
+  const context = getSharedAudioContext();
+  context.state = "suspended";
+  let releaseResume;
+  context.resume = () => new Promise(resolve => {
+    releaseResume = () => { context.state = "running"; resolve(); };
+  });
+
+  await handle.refreshEffects({ playbackRate: 0.8, nativeEffects: profile });
+  assert.equal(handle.outputState, "direct");
+  assert.equal(handle.effectsState.enabled, false);
+
+  releaseResume();
+  await tick();
+  assert.equal(handle.outputState, "attached-dsp");
+  assert.equal(handle.effectsState.enabled, true);
+  assert.equal(handle.audio.playbackRate, 0.8);
+
+  handle.destroy();
+  await closeSharedAudioContext();
+});
+
+test("deferred seek listeners clean up on error or superseding stop", async () => {
+  const handle = new NativeAudioHandle("seek-cleanup.mp3");
+  const active = new Map([["loadedmetadata", new Set()], ["canplay", new Set()], ["error", new Set()]]);
+  const origAdd = handle.audio.addEventListener.bind(handle.audio);
+  const origRemove = handle.audio.removeEventListener.bind(handle.audio);
+  handle.audio.addEventListener = (type, fn, opts) => {
+    active.get(type)?.add(fn);
+    return origAdd(type, fn, opts);
+  };
+  handle.audio.removeEventListener = (type, fn, opts) => {
+    active.get(type)?.delete(fn);
+    return origRemove(type, fn, opts);
+  };
+  let storedTime = 0;
+  Object.defineProperty(handle.audio, "currentTime", {
+    configurable: true,
+    get: () => storedTime,
+    set: value => {
+      if (value > 0) throw new Error("seek not ready");
+      storedTime = value;
+    }
+  });
+
+  await handle.play({ offset: 12 });
+  assert.deepEqual([...active.values()].map(set => set.size), [1, 1, 1]);
+  handle.audio.dispatchEvent(new Event("error"));
+  assert.deepEqual([...active.values()].map(set => set.size), [0, 0, 0]);
+
+  await handle.play({ offset: 25 });
+  assert.deepEqual([...active.values()].map(set => set.size), [1, 1, 1]);
+  await handle.stop();
+  assert.deepEqual([...active.values()].map(set => set.size), [0, 0, 0]);
+
+  handle.destroy();
+});

@@ -8,6 +8,7 @@ export class NativeAudioHandle {
   #dryGain = null;
   #wetGain = null;
   #cancelFade = null;
+  #cancelPendingSeek = null;
   #durationHandler;
   #attachmentAttempted = false;
   #effectsGeneration = 0;
@@ -97,6 +98,7 @@ export class NativeAudioHandle {
   }
 
   #releaseElement() {
+    this.#cancelPendingSeek?.();
     this.audio.pause();
     this.audio.removeEventListener("ended", this.#endedHandler);
     this.audio.removeEventListener("loadedmetadata", this.#durationHandler);
@@ -122,6 +124,7 @@ export class NativeAudioHandle {
   async play({ offset = 0, volume = 0.8, playbackRate = 1, loop = false, fadeInMs = 0, nativeEffects = null, isCurrent = () => true } = {}) {
     if (!isCurrent() || this.#destroyed) return { ok: true, ignored: true };
     this.#cancelFade?.();
+    this.#cancelPendingSeek?.();
     const playToken = ++this.#playToken;
     const owns = () => isCurrent() && !this.#destroyed && playToken === this.#playToken;
     if (this.#sourceNode?.context.state === "closed") {
@@ -212,6 +215,7 @@ export class NativeAudioHandle {
 
   async #halt({ fadeOutMs = 0, isCurrent = () => true }, reset) {
     this.#cancelFade?.();
+    this.#cancelPendingSeek?.();
     const token = ++this.#playToken;
     const owns = () => isCurrent() && !this.#destroyed && token === this.#playToken;
     if (fadeOutMs > 0 && this.playing) await this.#fadeElementVolume(0, fadeOutMs, { isCurrent: owns });
@@ -224,6 +228,7 @@ export class NativeAudioHandle {
 
   async shuttlePreview({ fromOffset = this.currentTime, toOffset = this.currentTime, durationMs = 500, volume = this.volume, playbackRate = this.#basePlaybackRate, isCurrent = () => true } = {}) {
     this.#cancelFade?.();
+    this.#cancelPendingSeek?.();
     const playToken = ++this.#playToken;
     const previewMs = Math.max(80, Number(durationMs) || 500);
     const start = Math.max(0, Number(fromOffset) || 0);
@@ -281,6 +286,7 @@ export class NativeAudioHandle {
 
   async cue({ offset = 0, volume = this.volume, isCurrent = () => true } = {}) {
     this.#cancelFade?.();
+    this.#cancelPendingSeek?.();
     const playToken = ++this.#playToken;
     this.volume = Math.min(1, Math.max(0, Number(volume) || 0));
     this.#setOutputGain(this.volume);
@@ -300,16 +306,27 @@ export class NativeAudioHandle {
     if (!this.playing || this.#destroyed) return;
     const generation = ++this.#effectsGeneration;
     const playToken = this.#playToken;
+    let resume = null;
     if (nativeEffects?.enabled && !this.#sourceNode) {
       const context = getSharedAudioContext();
       if (context && context.state !== "running") {
-        await waitWithTimeout(resumeSharedAudioContextSync().catch(() => {}), 80);
+        resume = resumeSharedAudioContextSync();
+        resume.catch(() => {});
+        await waitWithTimeout(resume, 80).catch(() => {});
         if (!this.playing || this.#destroyed || generation !== this.#effectsGeneration || playToken !== this.#playToken) return;
       }
     }
     this.#basePlaybackRate = playbackRate;
     this.#configureNativeEffects(nativeEffects, playbackRate);
+    const configuredGeneration = this.#effectsGeneration;
     if (!this.playing || this.#destroyed || playToken !== this.#playToken) return;
+    if (!this.#sourceNode && nativeEffects?.enabled && resume) {
+      void resume.then(() => {
+        if (this.playing && !this.#destroyed && playToken === this.#playToken && configuredGeneration === this.#effectsGeneration) {
+          return this.refreshEffects({ nativeEffects, playbackRate });
+        }
+      }).catch(error => logger.log("Deferred DSP unavailable.", error));
+    }
     this.#startDynamicEffects(nativeEffects, playbackRate);
   }
 
@@ -333,6 +350,7 @@ export class NativeAudioHandle {
   destroy() {
     this.#destroyed = true;
     this.#cancelFade?.();
+    this.#cancelPendingSeek?.();
     this.#playToken += 1;
     this.#stopDynamicEffects({ keepGraph: false });
     releaseShuttleAudio(this.#shuttleAudio);
@@ -362,17 +380,30 @@ export class NativeAudioHandle {
   }
 
   #setCurrentTimeWhenMetadataReady(offset = 0, playToken = this.#playToken, isCurrent = () => true) {
+    this.#cancelPendingSeek?.();
+    const audio = this.audio;
     const target = Math.max(0, Number(offset) || 0);
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      audio.removeEventListener("loadedmetadata", apply);
+      audio.removeEventListener("canplay", apply);
+      audio.removeEventListener("error", onError);
+      if (this.#cancelPendingSeek === cleanup) this.#cancelPendingSeek = null;
+    };
     const apply = () => {
-      this.audio.removeEventListener("loadedmetadata", apply);
-      this.audio.removeEventListener("canplay", apply);
+      cleanup();
       if (!isCurrent() || this.#destroyed || playToken !== this.#playToken) return;
       this.#trySetCurrentTime(target);
     };
-    this.audio.addEventListener("loadedmetadata", apply, { once: true });
-    this.audio.addEventListener("canplay", apply, { once: true });
+    const onError = () => cleanup();
+    this.#cancelPendingSeek = cleanup;
+    audio.addEventListener("loadedmetadata", apply, { once: true });
+    audio.addEventListener("canplay", apply, { once: true });
+    audio.addEventListener("error", onError, { once: true });
     try {
-      this.audio.load();
+      audio.load();
     } catch (_error) {
       // play() will also trigger loading; this is only a best-effort offset hook.
     }

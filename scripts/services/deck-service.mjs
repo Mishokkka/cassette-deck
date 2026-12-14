@@ -196,6 +196,10 @@ async function commitTransport({ current, statePatch = {}, action, cassette = nu
   requireAuthority();
   const now = Date.now();
   const effects = EffectsService.getPlaybackOptions(cassette?.effects ?? {});
+  const keepActiveMedia = !playback && isActivePlaybackStatus(current.status) && Boolean(current.trackPath) && hasTrackPathChanged(current, track);
+  const mediaTrack = keepActiveMedia
+    ? { ...(track ?? {}), id: track?.id ?? current.trackId, path: current.trackPath, duration: current.duration }
+    : track;
   let next = assertValidState({
     ...current,
     ...statePatch,
@@ -205,15 +209,15 @@ async function commitTransport({ current, statePatch = {}, action, cassette = nu
     schemaVersion: current.schemaVersion,
     playbackRate: normalizePlaybackRate(statePatch.playbackRate ?? current.playbackRate ?? effects.playbackRate),
     command: null
-  }, { cassette, track, current });
+  }, { cassette, track: mediaTrack, current });
 
-  next.duration = getKnownDuration(track) ?? next.duration ?? null;
+  next.duration = getKnownDuration(mediaTrack) ?? next.duration ?? null;
   next.expectedEndAt = expectedEndAt(next, next.duration, now);
   const command = buildClientCommand({
     deckState: next,
     action,
     cassette,
-    track,
+    track: mediaTrack,
     offset: commandOptions.offset ?? next.offset ?? 0,
     ...commandOptions
   });
@@ -228,7 +232,7 @@ async function commitTransport({ current, statePatch = {}, action, cassette = nu
       nativeEffects: { ...(effects.nativeEffects ?? {}) }
     };
   }
-  warmTrack(track, action);
+  warmTrack(mediaTrack, action);
   return { ok: true, deckState: next, command };
 }
 

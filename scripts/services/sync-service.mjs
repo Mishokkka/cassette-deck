@@ -75,8 +75,7 @@ export class SyncService {
   static #scheduleNaturalEndWithCache(deckState = {}) {
     if (deckState.status === "playing") {
       const cachedDuration = PreloadService.getCachedDuration(deckState.trackPath);
-      const stateDuration = normalizeDuration(deckState.duration);
-      if (cachedDuration && (normalizeTimestamp(deckState.expectedEndAt) === null || !stateDuration || Math.abs(stateDuration - cachedDuration) > 0.5)) {
+      if (cachedDuration) {
         this.#scheduleNaturalEnd({ ...deckState, duration: cachedDuration, expectedEndAt: computeEnd(deckState, cachedDuration) });
         return;
       }

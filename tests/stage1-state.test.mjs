@@ -191,6 +191,76 @@ test("migration clears stale duration and expectedEndAt when trackPath changes",
   }, values.library);
   assert.equal(unchanged.duration, 42);
   assert.equal(unchanged.expectedEndAt, 9999999999999);
+
+  const missingOldPath = migrateDeckStateValue({
+    cassetteId: "tape",
+    trackId: "two",
+    trackPath: null,
+    duration: 5,
+    expectedEndAt: Date.now() + 5000,
+    status: "playing"
+  }, values.library);
+  assert.equal(missingOldPath.trackPath, "long.mp3");
+  assert.equal(missingOldPath.duration, null);
+  assert.equal(missingOldPath.expectedEndAt, null);
+
+  const clearedPathLibrary = {
+    revision: 1,
+    cassettes: [{ id: "tape", tracks: [{ id: "two", path: "", duration: null }] }]
+  };
+  const clearedTrackPath = migrateDeckStateValue({
+    cassetteId: "tape",
+    trackId: "two",
+    trackPath: "short.mp3",
+    duration: 5,
+    expectedEndAt: Date.now() + 5000,
+    status: "playing"
+  }, clearedPathLibrary);
+  assert.equal(clearedTrackPath.trackPath, null);
+  assert.equal(clearedTrackPath.duration, null);
+  assert.equal(clearedTrackPath.expectedEndAt, null);
+
+  const deletedTrack = migrateDeckStateValue({
+    cassetteId: "tape",
+    trackId: "missing",
+    trackPath: "short.mp3",
+    duration: 5,
+    expectedEndAt: Date.now() + 5000,
+    status: "playing"
+  }, values.library);
+  assert.equal(deletedTrack.duration, null);
+  assert.equal(deletedTrack.expectedEndAt, null);
+});
+
+test("intervening volume command cannot mask active track path replacement from reconciliation", async () => {
+  const prevLibrary = structuredClone(values.library);
+  values.effectsEnabled = true;
+  values.library = {
+    revision: 1,
+    cassettes: [{
+      id: "tape",
+      effects: { preset: "old-tape", playbackRate: 0.8 },
+      tracks: [{ id: "one", path: "short.mp3", duration: 30 }]
+    }]
+  };
+  values.deckState = { ...playing(), status: "stopped", lidOpen: false, offset: 0, startedAt: null };
+  try {
+    await gmHandleTransportRequest({ requesterId: gm.id, action: "play", cassetteId: "tape", trackId: "one" });
+    values.library.cassettes[0].tracks[0].path = "replacement.mp3";
+    values.library.cassettes[0].tracks[0].duration = null;
+
+    const volResult = await gmHandleTransportRequest({ requesterId: gm.id, action: "volume", volume: 0.4 });
+    assert.equal(volResult.deckState.trackPath, "short.mp3");
+
+    const reconciled = await gmReconcileDeckStateWithLibrary({ reason: "library-changed" });
+    assert.notEqual(reconciled.ignored, true);
+    assert.equal(reconciled.deckState.status, "stopped");
+    assert.equal(reconciled.deckState.trackPath, "replacement.mp3");
+    assert.equal(reconciled.deckState.duration, null);
+  } finally {
+    values.library = prevLibrary;
+    values.effectsEnabled = true;
+  }
 });
 
 test("library lowpass edit reconciles even after an intervening volume command", async () => {
@@ -270,5 +340,97 @@ test("handleTrackDurationKnown reschedules back to world duration after intermed
   } finally {
     SyncService.stop();
     PreloadService.clear();
+  }
+});
+
+test("small cached metadata corrections survive world-state sync and authority refresh", async () => {
+  PreloadService.clear();
+  const base = playing();
+  values.deckState = { ...base, duration: 5, playbackRate: 0.8, expectedEndAt: base.startedAt + 6250, authorityHeartbeatAt: Date.now() };
+  SyncService.start();
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    SyncService.handleTrackDurationKnown({ path: "short.mp3", duration: 5.4 });
+    assert.equal(SyncService.getStatus().scheduledEnd.expectedEndAt, base.startedAt + 6750);
+
+    SyncService.handleDeckStateChanged(values.deckState);
+    assert.equal(SyncService.getStatus().scheduledEnd.expectedEndAt, base.startedAt + 6750);
+
+    values.deckState.authorityHeartbeatAt = Date.now();
+    SyncService.refreshAuthority({ reason: "user-activity" });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(SyncService.getStatus().scheduledEnd.expectedEndAt, base.startedAt + 6750);
+  } finally {
+    SyncService.stop();
+    PreloadService.clear();
+  }
+});
+
+test("sync pulse clears one-shot forceRefreshEffects flag inherited from state.command", async () => {
+  const prevUsers = game.users;
+  const prevModules = game.modules;
+  const prevSocketlib = globalThis.socketlib;
+  const prevHooks = globalThis.Hooks;
+  const prevUi = globalThis.ui;
+  const prevAudio = globalThis.Audio;
+
+  const player = { id: "player-1", name: "Player", isGM: false, active: true, role: 1 };
+  const handlers = new Map();
+  const emittedCommands = [];
+
+  game.users = {
+    contents: [gm, player],
+    get: id => (id === gm.id ? gm : id === player.id ? player : null)
+  };
+  game.modules = { get: id => id === "socketlib" ? { active: true } : null };
+  globalThis.socketlib = {
+    registerModule: () => ({
+      register: (name, fn) => handlers.set(name, fn),
+      executeAsUser: async () => ({ ok: true }),
+      executeForOthers: async () => ({ ok: true })
+    })
+  };
+  globalThis.Hooks = {
+    callAll: (name, payload) => {
+      if (name === "cassetteDeck.transportCommandReceived") emittedCommands.push(payload);
+    }
+  };
+  globalThis.ui = { notifications: { warn: () => {}, info: () => {}, error: () => {} } };
+  globalThis.Audio = class extends EventTarget {
+    paused = true;
+    play() { this.paused = false; return Promise.resolve(); }
+    pause() { this.paused = true; }
+    removeAttribute() {}
+    load() {}
+  };
+
+  const { AudioEngine } = await import("../scripts/services/audio-engine.mjs");
+  const { CassetteSocket } = await import(`../scripts/core/socket.mjs?pulse=${Date.now()}`);
+  try {
+    assert.equal(CassetteSocket.init(), true);
+    await handlers.get("gmIssueSession").call(
+      { socketdata: { userId: player.id } },
+      { requestedUserId: player.id, requestId: "req-pulse" }
+    );
+    values.deckState = {
+      ...playing(),
+      seq: 90,
+      playbackSeq: 90,
+      revision: 90,
+      command: { commandId: "prev-reconcile", seq: 90, playbackSeq: 90, revision: 90, forceRefreshEffects: true, path: "short.mp3" }
+    };
+    const result = await CassetteSocket.broadcastCurrentSync({ reason: "pulse" });
+    assert.equal(result.ok, true);
+    assert.equal(result.ephemeral, true);
+    assert.equal(emittedCommands.length, 1);
+    assert.equal(emittedCommands[0].forceRefreshEffects, false);
+  } finally {
+    await AudioEngine.unload();
+    game.users = prevUsers;
+    game.modules = prevModules;
+    globalThis.socketlib = prevSocketlib;
+    globalThis.Hooks = prevHooks;
+    globalThis.ui = prevUi;
+    globalThis.Audio = prevAudio;
   }
 });

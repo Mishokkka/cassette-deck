@@ -85,12 +85,12 @@ export function migrateDeckStateValue(raw, library) {
   const cassette = library?.cassettes?.find?.((item) => item.id === deck.cassetteId) ?? null;
   const track = cassette?.tracks?.find?.((item) => item.id === deck.trackId) ?? null;
   const previousPath = normalizeTrackPath(deck.trackPath);
-  const nextPath = normalizeTrackPath(track?.path) ?? previousPath;
-  const pathChanged = Boolean(previousPath && nextPath && previousPath !== nextPath);
-  const duration = pathChanged
-    ? normalizeDuration(track?.duration)
-    : (normalizeDuration(track?.duration) ?? normalizeDuration(deck.duration));
-  const expectedEndAt = pathChanged ? null : normalizeTimestamp(deck.expectedEndAt);
+  const nextPath = track ? normalizeTrackPath(track.path) : previousPath;
+  const sameMediaIdentity = Boolean(track && previousPath && nextPath && previousPath === nextPath);
+  const duration = sameMediaIdentity
+    ? (normalizeDuration(track?.duration) ?? normalizeDuration(deck.duration))
+    : normalizeDuration(track?.duration);
+  const expectedEndAt = sameMediaIdentity ? normalizeTimestamp(deck.expectedEndAt) : null;
   return {
     ...deck,
     schemaVersion: SCHEMA_VERSIONS.deckState,
