@@ -732,3 +732,55 @@ test("SyncService retries after temporary authority claim failure and cancels on
   assert.equal(timers.size, 0);
   delete game.users.activeGM;
 });
+
+test("out-of-order effectsEnabledChanged and libraryChanged schedule client recovery", async t => {
+  game.user = player;
+  values.preloadStrategy = "none";
+  values.library = {
+    revision: 1,
+    cassettes: [{
+      id: "tape",
+      effects: { preset: "old-tape", playbackRate: 1, volumeMultiplier: 1, lowpass: 1800 },
+      tracks: [{ id: "one", path: "a.mp3", duration: 60 }]
+    }]
+  };
+  values.deckState = state({ playbackRate: 1 });
+
+  const hookHandlers = new Map();
+  foundry.applications = { api: { ApplicationV2: class {}, HandlebarsApplicationMixin: Base => Base } };
+  Hooks.on = (name, fn) => hookHandlers.set(name, fn);
+  const { registerHooks } = await import(`../scripts/hooks.mjs?hooks=${Date.now()}`);
+  registerHooks();
+
+  let playCalls = 0;
+  startPlayback = () => { playCalls += 1; return Promise.resolve(); };
+  const refreshEffects = t.mock.method(NativeAudioHandle.prototype, "refreshEffects");
+
+  await AudioEngine.applyTransportCommand(buildCommandFromDeckState(values.deckState, { action: "play" }));
+  assert.equal(playCalls, 1);
+  assert.equal(timers.size, 0);
+
+  values.effectsEnabled = false;
+  hookHandlers.get(HOOKS.effectsEnabledChanged)();
+  assert.equal(timers.size, 1);
+  await nextTimer();
+  assert.equal(playCalls, 1);
+  assert.equal(refreshEffects.mock.callCount(), 1);
+  assert.equal(refreshEffects.mock.calls.at(-1).arguments[0].nativeEffects.enabled, false);
+
+  values.effectsEnabled = true;
+  values.library = {
+    revision: 2,
+    cassettes: [{
+      id: "tape",
+      effects: { preset: "old-tape", playbackRate: 1, volumeMultiplier: 1, lowpass: 900 },
+      tracks: [{ id: "one", path: "a.mp3", duration: 60 }]
+    }]
+  };
+  hookHandlers.get(HOOKS.libraryChanged)();
+  assert.equal(timers.size, 1);
+  await nextTimer();
+  assert.equal(playCalls, 1);
+  assert.equal(refreshEffects.mock.callCount(), 2);
+  assert.equal(refreshEffects.mock.calls.at(-1).arguments[0].nativeEffects.lowpass, 900);
+});

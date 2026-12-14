@@ -14,6 +14,7 @@ import { invalidateLibraryCache } from "./services/library-service.mjs";
 import { SyncService } from "./services/sync-service.mjs";
 import { AudioEngine } from "./services/audio-engine.mjs";
 import { isMigrationInProgress } from "./core/migration.mjs";
+import { getDeckState } from "./core/settings.mjs";
 
 let lastDeckState = null;
 
@@ -34,7 +35,11 @@ async function broadcastResult(result, label) {
 
 export function registerHooks() {
   Hooks.on(HOOKS.effectsEnabledChanged, () => {
-    if (!AuthorityService.isLocalAuthority || isMigrationInProgress()) return;
+    if (isMigrationInProgress()) return;
+    if (!AuthorityService.isLocalAuthority) {
+      AudioEngine.scheduleStateRecovery(getDeckState());
+      return;
+    }
     void gmReconcileDeckStateWithLibrary({ reason: "effects-setting-changed" })
       .then(result => broadcastResult(result, "Effects reconciliation"))
       .catch(error => logger.warn("Effects reconciliation failed.", error));
@@ -45,10 +50,14 @@ export function registerHooks() {
     getWidget()?.invalidatePreloadWarmKey?.();
     PreloadService.invalidateWarm("library-changed");
     void PreloadService.warmFromCurrentContext({ reason: "library-changed" });
-    if (AuthorityService.isLocalAuthority && !isMigrationInProgress()) {
-      void gmReconcileDeckStateWithLibrary({ reason: "library-changed" })
-        .then((result) => broadcastResult(result, "Library reconciliation"))
-        .catch((error) => logger.warn("Library reconciliation failed.", error));
+    if (!isMigrationInProgress()) {
+      if (AuthorityService.isLocalAuthority) {
+        void gmReconcileDeckStateWithLibrary({ reason: "library-changed" })
+          .then((result) => broadcastResult(result, "Library reconciliation"))
+          .catch((error) => logger.warn("Library reconciliation failed.", error));
+      } else {
+        AudioEngine.scheduleStateRecovery(getDeckState());
+      }
     }
     rerenderIfRendered(getWidget());
     getLibraryApp()?.handleExternalLibraryChange?.();
