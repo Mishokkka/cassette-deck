@@ -1,3 +1,4 @@
+import { EffectsService } from "./services/effects-service.mjs";
 import { HOOKS } from "./core/constants.mjs";
 import { AuthorityService } from "./core/authority.mjs";
 import { logger } from "./core/logger.mjs";
@@ -23,7 +24,7 @@ function rerenderIfRendered(app) {
 }
 
 async function broadcastResult(result, label) {
-  if (!result?.ok || !result.command) return;
+  if (!result?.ok || !result.command || !AuthorityService.isLocalAuthority) return;
   try {
     await CassetteSocket.broadcastTransportCommand(result.command);
   } catch (error) {
@@ -32,6 +33,13 @@ async function broadcastResult(result, label) {
 }
 
 export function registerHooks() {
+  Hooks.on(HOOKS.effectsEnabledChanged, () => {
+    if (!AuthorityService.isLocalAuthority || isMigrationInProgress()) return;
+    void gmReconcileDeckStateWithLibrary({ reason: "effects-setting-changed" })
+      .then(result => broadcastResult(result, "Effects reconciliation"))
+      .catch(error => logger.warn("Effects reconciliation failed.", error));
+  });
+
   Hooks.on(HOOKS.libraryChanged, () => {
     invalidateLibraryCache();
     getWidget()?.invalidatePreloadWarmKey?.();
@@ -77,7 +85,10 @@ export function registerHooks() {
   });
 
   Hooks.on(HOOKS.audioRuntimeChanged, (runtime = {}) => {
-    if (runtime?.personalVolumeChanged) AudioEngine.refreshPersonalVolume?.();
+    if (runtime?.personalVolumeChanged) {
+      AudioEngine.refreshPersonalVolume?.();
+      EffectsService.refreshPersonalVolume?.();
+    }
     const widget = getWidget();
     rerenderIfRendered(getDiagnosticsApp());
     if (!widget?.rendered) return;
@@ -87,6 +98,8 @@ export function registerHooks() {
       void widget.refreshFromTransportCommand?.(runtime.command);
     }
   });
+
+  Hooks.on(HOOKS.trackDurationKnown, event => SyncService.handleTrackDurationKnown(event));
 
   Hooks.on(HOOKS.audioTrackEnded, (payload = {}) => {
     if (!AuthorityService.isLocalAuthority) return;

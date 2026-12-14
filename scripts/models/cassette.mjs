@@ -1,3 +1,4 @@
+import { normalizeDuration } from "../core/utils.mjs";
 const LEGACY_LABEL_FONT_IDS = new Set(["handwritten", "marker", "typewriter", "print", "digital"]);
 
 export const CASSETTE_ACCESS_MODES = Object.freeze([
@@ -94,7 +95,7 @@ export function normalizeTrack(source = {}) {
   track.id = String(track.id || foundry.utils.randomID());
   track.title = String(track.title || "Безымянная дорожка").trim() || "Безымянная дорожка";
   track.path = String(track.path || "").trim();
-  track.duration = Number.isFinite(Number(track.duration)) && Number(track.duration) >= 0 ? Number(track.duration) : null;
+  track.duration = normalizeDuration(track.duration);
   track.transcript = String(track.transcript || "");
   track.tags = Array.isArray(track.tags)
     ? track.tags.map((tag) => String(tag).trim()).filter(Boolean)

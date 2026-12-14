@@ -236,6 +236,20 @@ export class PreloadService {
     return cached;
   }
 
+  static recordDuration(path, value) {
+    const duration = normalizeDuration(value);
+    const key = String(path ?? "").trim();
+    if (!key || !duration) return { updated: false, duration: null };
+    const cached = this.#cache.get(key);
+    const updated = cached?.duration !== duration;
+    if (!cached) this.#enforceCacheLimit({ reserve: 1 });
+    const entry = cached ?? { path: key, timestamp: Date.now(), kind: "metadata" };
+    entry.cancel?.();
+    Object.assign(entry, { duration, lastAccessed: Date.now(), ok: true, status: "ready", error: null, reason: null });
+    this.#cache.set(key, entry);
+    return { updated, duration };
+  }
+
   static getCachedDuration(path) {
     const cached = this.getCached(path);
     return normalizeDuration(cached?.duration);

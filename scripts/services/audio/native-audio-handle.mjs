@@ -1,28 +1,37 @@
+import { getSharedAudioContext, resumeSharedAudioContextSync, closeSharedAudioContext } from "./shared-audio-context.mjs";
 import { logger } from "../../core/logger.mjs";
 import { clampNumber, resolveFoundryAudioPath } from "../../core/utils.mjs";
 import { createShuttleAudio, normalizeShuttleSourceVolume, playHtmlShuttleScan, releaseShuttleAudio } from "./shuttle-preview.mjs";
 
 export class NativeAudioHandle {
   kind = "native";
-  static #context = null;
+  #dryGain = null;
+  #wetGain = null;
+  #cancelFade = null;
+  #durationHandler;
+  #attachmentAttempted = false;
+  #effectsGeneration = 0;
 
-  static async closeSharedContext() {
-    const context = NativeAudioHandle.#context;
-    NativeAudioHandle.#context = null;
-    if (!context || context.state === "closed") return;
-    try { await context.close(); } catch (_error) {}
+  get outputState() {
+    if (!this.#sourceNode) return "direct";
+    return this.effectsState.enabled ? "attached-dsp" : "attached-dry";
   }
 
-  constructor(path, { onEnded = null } = {}) {
+  static closeSharedContext() {
+    return closeSharedAudioContext();
+  }
+
+  constructor(path, { onEnded = null, onDurationKnown = null } = {}) {
     this.path = path;
     this.src = resolveFoundryAudioPath(path);
-    this.audio = new Audio(this.src);
-    this.audio.preload = "auto";
     this.#onEnded = typeof onEnded === "function" ? onEnded : null;
     this.#endedHandler = () => this.#emitEnded();
-    this.audio.addEventListener("ended", this.#endedHandler);
+    this.#durationHandler = () => {
+      const duration = this.duration;
+      if (duration > 0 && Number.isFinite(duration)) onDurationKnown?.({ path: this.path, duration });
+    };
+    this.#createElement();
     this.volume = 0.8;
-    this._fadeToken = 0;
     this.effectsState = { enabled: false, preset: "clean" };
 
     this.#sourceNode = null;
@@ -46,7 +55,6 @@ export class NativeAudioHandle {
     this.#syncRateMultiplier = 1;
     this.#random = Math.random;
     this.#graphReady = false;
-    this.#fadeToken = 0;
     this.#playToken = 0;
     this.#destroyed = false;
     this.#shuttleAudio = null;
@@ -73,14 +81,32 @@ export class NativeAudioHandle {
   #syncRateMultiplier;
   #random;
   #graphReady;
-  #fadeToken;
   #playToken;
   #destroyed;
   #shuttleAudio;
   #onEnded;
   #endedHandler;
 
+  #createElement() {
+    this.audio = new Audio(this.src);
+    this.audio.preload = "auto";
+    this.audio.addEventListener("ended", this.#endedHandler);
+    this.audio.addEventListener("loadedmetadata", this.#durationHandler);
+    this.audio.addEventListener("durationchange", this.#durationHandler);
+    this.#attachmentAttempted = false;
+  }
+
+  #releaseElement() {
+    this.audio.pause();
+    this.audio.removeEventListener("ended", this.#endedHandler);
+    this.audio.removeEventListener("loadedmetadata", this.#durationHandler);
+    this.audio.removeEventListener("durationchange", this.#durationHandler);
+    this.audio.removeAttribute("src");
+    this.audio.load();
+  }
+
   get playing() {
+    if (this.#sourceNode?.context.state === "closed") return false;
     return !this.audio.paused && !this.audio.ended;
   }
 
@@ -94,11 +120,19 @@ export class NativeAudioHandle {
   }
 
   async play({ offset = 0, volume = 0.8, playbackRate = 1, loop = false, fadeInMs = 0, nativeEffects = null, isCurrent = () => true } = {}) {
-    this.#fadeToken += 1;
+    if (!isCurrent() || this.#destroyed) return { ok: true, ignored: true };
+    this.#cancelFade?.();
     const playToken = ++this.#playToken;
+    const owns = () => isCurrent() && !this.#destroyed && playToken === this.#playToken;
+    if (this.#sourceNode?.context.state === "closed") {
+      this.#stopDynamicEffects({ keepGraph: false });
+      this.#releaseElement();
+      this.#createElement();
+    }
     this.audio.pause();
-    this.volume = volume;
-    this.audio.volume = fadeInMs > 0 ? 0 : volume;
+    this.#stopDynamicEffects({ keepGraph: true });
+    this.volume = clampNumber(volume, 0, 1, 0.8);
+    this.#setOutputGain(fadeInMs > 0 ? 0 : this.volume);
     this.audio.loop = loop;
     this.#basePlaybackRate = playbackRate;
     this.#wowRateMultiplier = 1;
@@ -114,97 +148,90 @@ export class NativeAudioHandle {
 
     if (!isCurrent() || this.#destroyed || playToken !== this.#playToken) return { ok: true, ignored: true };
 
-    let playPromise = null;
+    const context = this.#sourceNode?.context ?? (nativeEffects?.enabled ? getSharedAudioContext() : null);
+    const resume = context && context.state !== "running" ? resumeSharedAudioContextSync() : null;
+    resume?.catch(() => {});
     try {
-      playPromise = this.audio.play();
+      this.#configureNativeEffects(nativeEffects, playbackRate);
+      const effectsGeneration = this.#effectsGeneration;
+      const playback = this.audio.play();
+      await playback;
+      if (!owns()) return { ok: true, ignored: true };
+      if (this.#sourceNode && resume && this.#sourceNode.context.state !== "running") {
+        await waitWithTimeout(resume, 150).catch(() => {});
+        if (!owns()) return { ok: true, ignored: true };
+        if (this.#sourceNode.context.state !== "running") {
+          this.audio.pause();
+          throw Object.assign(new Error("AudioContext is suspended; user gesture required."), { name: "NotAllowedError" });
+        }
+      }
+      if (effectsGeneration === this.#effectsGeneration && !this.#sourceNode && nativeEffects?.enabled && resume) {
+        void resume.then(() => {
+          if (owns() && this.playing && effectsGeneration === this.#effectsGeneration) return this.refreshEffects({ nativeEffects, playbackRate });
+        }).catch(error => logger.log("Deferred DSP unavailable.", error));
+      }
+      if (effectsGeneration === this.#effectsGeneration) this.#startDynamicEffects(nativeEffects, playbackRate);
+      if (fadeInMs > 0) await this.#fadeElementVolume(this.volume, fadeInMs, { isCurrent: owns });
+      return owns() ? { ok: true } : { ok: true, ignored: true };
     } catch (error) {
-      if (!isCurrent() || this.#destroyed || playToken !== this.#playToken) return { ok: true, ignored: true };
+      if (!owns()) return { ok: true, ignored: true };
+      this.#stopDynamicEffects({ keepGraph: true });
       throw error;
     }
-
-    if (playPromise instanceof Promise) {
-      const quickStart = await Promise.race([
-        playPromise.then(
-          () => ({ ok: true }),
-          (error) => ({ ok: false, error })
-        ),
-        wait(75).then(() => ({ pending: true }))
-      ]);
-
-      if (!isCurrent() || this.#destroyed || playToken !== this.#playToken) {
-        this.audio.pause();
-        return { ok: true, ignored: true };
-      }
-
-      if (quickStart?.ok === false) throw quickStart.error;
-      if (quickStart?.pending) {
-        void playPromise.catch((error) => {
-          if (isCurrent() && !this.#destroyed && playToken === this.#playToken) {
-            logger.warn("Native audio play promise rejected after startup.", error);
-          }
-        });
-      }
-    }
-
-    void this.#configureNativeEffects(nativeEffects, playbackRate)
-      .then(() => {
-        if (isCurrent() && !this.#destroyed && playToken === this.#playToken) {
-          this.#startDynamicEffects(nativeEffects, playbackRate);
-        }
-      })
-      .catch((error) => {
-        if (isCurrent() && !this.#destroyed && playToken === this.#playToken) {
-          logger.warn("Native audio effects configuration failed after playback start.", error);
-        }
-      });
-
-    if (fadeInMs > 0) await this.#fadeElementVolume(volume, fadeInMs, { isCurrent });
-    return { ok: true };
   }
-
 
   setVolume(volume = 0.8) {
-    this.#fadeToken += 1;
-    const value = Math.min(1, Math.max(0, Number(volume) || 0));
-    this.volume = value;
-    if (this.audio) this.audio.volume = value;
+    this.#cancelFade?.();
+    this.volume = clampNumber(volume, 0, 1, 0);
+    this.#setOutputGain(this.volume);
   }
 
-  async pause({ fadeOutMs = 0, isCurrent = () => true } = {}) {
-    this.#fadeToken += 1;
-    this.#playToken += 1;
-    if (fadeOutMs > 0) await this.#fadeElementVolume(0, fadeOutMs, { isCurrent });
-    if (!isCurrent() || this.#destroyed) return;
-    this.audio.pause();
-    this.#stopDynamicEffects({ keepGraph: true });
-    this.audio.volume = this.volume;
-  }
-
-  async stop({ fadeOutMs = 0, isCurrent = () => true } = {}) {
-    this.#fadeToken += 1;
-    this.#playToken += 1;
-    if (fadeOutMs > 0) await this.#fadeElementVolume(0, fadeOutMs, { isCurrent });
-    if (!isCurrent() || this.#destroyed) return;
-    this.audio.pause();
-    this.#stopDynamicEffects({ keepGraph: true });
-    try {
-      this.audio.currentTime = 0;
-    } catch (error) {
-      logger.log("Could not reset native audio currentTime.", error);
+  #setOutputGain(value, { rampMs = 0 } = {}) {
+    const target = clampNumber(value, 0, 1, 0);
+    if (!this.#sourceNode) {
+      this.audio.volume = target;
+      return;
     }
-    this.audio.volume = this.volume;
+    this.audio.volume = 1;
+    const gain = this.#masterGain.gain;
+    const now = this.#sourceNode.context.currentTime;
+    const current = gain.value;
+    gain.cancelScheduledValues(now);
+    gain.setValueAtTime(current, now);
+    if (rampMs > 0) gain.linearRampToValueAtTime(target, now + rampMs / 1000);
+    else gain.setValueAtTime(target, now);
   }
 
+  pause(options = {}) {
+    return this.#halt(options, false);
+  }
+
+  stop(options = {}) {
+    return this.#halt(options, true);
+  }
+
+  async #halt({ fadeOutMs = 0, isCurrent = () => true }, reset) {
+    this.#cancelFade?.();
+    const token = ++this.#playToken;
+    const owns = () => isCurrent() && !this.#destroyed && token === this.#playToken;
+    if (fadeOutMs > 0 && this.playing) await this.#fadeElementVolume(0, fadeOutMs, { isCurrent: owns });
+    if (!owns()) return;
+    this.audio.pause();
+    this.#stopDynamicEffects({ keepGraph: true, keepNoise: false });
+    this.#setOutputGain(0);
+    if (reset) this.#trySetCurrentTime(0);
+  }
 
   async shuttlePreview({ fromOffset = this.currentTime, toOffset = this.currentTime, durationMs = 500, volume = this.volume, playbackRate = this.#basePlaybackRate, isCurrent = () => true } = {}) {
-    this.#fadeToken += 1;
+    this.#cancelFade?.();
     const playToken = ++this.#playToken;
     const previewMs = Math.max(80, Number(durationMs) || 500);
     const start = Math.max(0, Number(fromOffset) || 0);
     const target = Math.max(0, Number(toOffset) || 0);
     const distance = Math.abs(target - start);
 
-    if (!isCurrent() || this.#destroyed || distance < 0.05) {
+    if (!isCurrent() || this.#destroyed) return { ok: true, ignored: true };
+    if (distance < 0.05) {
       if (Number.isFinite(target)) this.#trySetCurrentTime(target);
       return { ok: true, skipped: true, reason: "no shuttle distance" };
     }
@@ -218,7 +245,7 @@ export class NativeAudioHandle {
     this.volume = normalizedVolume;
     this.audio.pause();
     this.audio.playbackRate = normalRate;
-    this.audio.volume = normalizedVolume;
+    this.#setOutputGain(normalizedVolume);
     this.#stopDynamicEffects({ keepGraph: true });
 
     const previewed = await this.#playAudibleShuttlePreview({
@@ -235,7 +262,7 @@ export class NativeAudioHandle {
     this.audio.pause();
     this.audio.playbackRate = normalRate;
     this.#trySetCurrentTime(target);
-    this.audio.volume = this.volume;
+    this.#setOutputGain(this.volume);
     this.#stopDynamicEffects({ keepGraph: true });
     return { ok: true, previewed, mode: previewed ? "audible-scan" : "silent-delay", fromOffset: start, toOffset: target };
   }
@@ -253,12 +280,12 @@ export class NativeAudioHandle {
   }
 
   async cue({ offset = 0, volume = this.volume, isCurrent = () => true } = {}) {
-    this.#fadeToken += 1;
-    this.#playToken += 1;
+    this.#cancelFade?.();
+    const playToken = ++this.#playToken;
     this.volume = Math.min(1, Math.max(0, Number(volume) || 0));
-    this.audio.volume = this.volume;
+    this.#setOutputGain(this.volume);
     await this.#ensureMetadata();
-    if (!isCurrent() || this.#destroyed) return { ok: true, ignored: true };
+    if (!isCurrent() || this.#destroyed || playToken !== this.#playToken) return { ok: true, ignored: true };
     try {
       this.audio.currentTime = Math.max(0, Number(offset) || 0);
     } catch (error) {
@@ -271,8 +298,15 @@ export class NativeAudioHandle {
 
   async refreshEffects({ playbackRate = this.#basePlaybackRate, nativeEffects = null } = {}) {
     if (!this.playing || this.#destroyed) return;
+    if (nativeEffects?.enabled && !this.#sourceNode) {
+      const context = getSharedAudioContext();
+      if (context && context.state !== "running") {
+        await waitWithTimeout(resumeSharedAudioContextSync().catch(() => {}), 80);
+        if (!this.playing || this.#destroyed) return;
+      }
+    }
     this.#basePlaybackRate = playbackRate;
-    await this.#configureNativeEffects(nativeEffects, playbackRate);
+    this.#configureNativeEffects(nativeEffects, playbackRate);
     if (!this.playing || this.#destroyed) return;
     this.#startDynamicEffects(nativeEffects, playbackRate);
   }
@@ -296,14 +330,12 @@ export class NativeAudioHandle {
 
   destroy() {
     this.#destroyed = true;
-    this.#fadeToken += 1;
+    this.#cancelFade?.();
     this.#playToken += 1;
     this.#stopDynamicEffects({ keepGraph: false });
     releaseShuttleAudio(this.#shuttleAudio);
     this.#shuttleAudio = null;
-    if (this.#endedHandler) this.audio.removeEventListener("ended", this.#endedHandler);
-    this.audio.removeAttribute("src");
-    this.audio.load();
+    this.#releaseElement();
   }
 
   #emitEnded() {
@@ -367,7 +399,8 @@ export class NativeAudioHandle {
     });
   }
 
-  async #configureNativeEffects(profile = null, playbackRate = 1) {
+  #configureNativeEffects(profile = null, playbackRate = 1) {
+    this.#effectsGeneration++;
     const enabled = Boolean(profile?.enabled);
 
     if (!enabled) {
@@ -375,10 +408,15 @@ export class NativeAudioHandle {
       if (this.#sourceNode) {
         const context = this.#sourceNode.context;
         const now = context.currentTime;
-        this.#lowpassNode?.frequency?.setTargetAtTime?.(22050, now, 0.02);
-        this.#highpassNode?.frequency?.setTargetAtTime?.(10, now, 0.02);
-        this.#dropoutGain?.gain?.setTargetAtTime?.(1, now, 0.02);
-        this.#noiseGain?.gain?.setTargetAtTime?.(0, now, 0.02);
+        this.#dryGain?.gain?.cancelScheduledValues?.(now);
+        this.#dryGain?.gain?.setValueAtTime?.(1, now);
+        this.#wetGain?.gain?.cancelScheduledValues?.(now);
+        this.#wetGain?.gain?.setValueAtTime?.(0, now);
+        for (const [param, value] of [[this.#lowpassNode?.frequency, 22050], [this.#highpassNode?.frequency, 10],
+          [this.#dropoutGain?.gain, 1], [this.#noiseGain?.gain, 0]]) {
+          param?.cancelScheduledValues(now);
+          param?.setValueAtTime(value, now);
+        }
         if (this.#saturationNode) this.#saturationNode.curve = null;
         configureCompressor(this.#compressorNode, 0);
       }
@@ -388,8 +426,8 @@ export class NativeAudioHandle {
       return;
     }
 
-    const context = await this.#prepareAudioContextForGraph();
-    if (!context) {
+    const context = this.#sourceNode?.context ?? getSharedAudioContext();
+    if (!context || (!this.#sourceNode && context.state !== "running")) {
       this.effectsState = { enabled: false, preset: profile?.preset ?? "unknown", reason: "Web Audio unavailable or suspended" };
       return;
     }
@@ -418,7 +456,10 @@ export class NativeAudioHandle {
     this.#basePlaybackRate = playbackRate;
     this.#applyPlaybackRate();
 
-    this.#ensureNoiseSource(context);
+    this.#dryGain?.gain?.cancelScheduledValues?.(now);
+    this.#dryGain?.gain?.setValueAtTime?.(0, now);
+    this.#wetGain?.gain?.cancelScheduledValues?.(now);
+    this.#wetGain?.gain?.setValueAtTime?.(1, now);
 
     this.effectsState = {
       enabled: true,
@@ -436,94 +477,56 @@ export class NativeAudioHandle {
     };
   }
 
-  async #prepareAudioContextForGraph() {
-    const context = this.#getAudioContext();
-    if (!context) return null;
-
-    if (context.state === "suspended") {
-      try {
-        await context.resume();
-      } catch (error) {
-        logger.log("Native Web Audio context resume failed; keeping direct media output.", error);
-        return null;
-      }
-    }
-
-    // Do not attach createMediaElementSource while the context is still suspended.
-    // Attaching reroutes the element away from direct browser output; if the context
-    // cannot actually run, the main track becomes silent while click SFX still works.
-    if (context.state !== "running") return null;
-    return context;
-  }
-
   #createAudioGraph(context) {
-    if (!context) return false;
-    if (this.#sourceNode) return this.#graphReady;
-
-    let source = null;
-    const nodes = [];
+    if (this.#attachmentAttempted) return this.#graphReady;
     try {
-      source = context.createMediaElementSource(this.audio);
+      const initialGain = this.audio.volume;
+      this.#masterGain = context.createGain();
+      this.#dryGain = context.createGain();
+      this.#masterGain.gain.value = initialGain;
+      this.#dryGain.connect(this.#masterGain).connect(context.destination);
+      this.#attachmentAttempted = true;
+      this.#sourceNode = context.createMediaElementSource(this.audio);
+      this.#sourceNode.connect(this.#dryGain);
+      this.#setOutputGain(initialGain);
+      this.#wetGain = context.createGain();
+      this.#wetGain.gain.value = 0;
+      this.#wetGain.connect(this.#masterGain);
       const highpass = context.createBiquadFilter();
       const lowpass = context.createBiquadFilter();
       const dropoutGain = context.createGain();
       const saturation = context.createWaveShaper();
       const compressor = context.createDynamicsCompressor();
-      const masterGain = context.createGain();
       const noiseHighpass = context.createBiquadFilter();
       const noiseLowpass = context.createBiquadFilter();
       const noiseGain = context.createGain();
-      nodes.push(highpass, lowpass, dropoutGain, saturation, compressor, masterGain, noiseHighpass, noiseLowpass, noiseGain);
 
       highpass.type = "highpass";
       lowpass.type = "lowpass";
       noiseHighpass.type = "highpass";
       noiseLowpass.type = "lowpass";
       dropoutGain.gain.value = 1;
-      masterGain.gain.value = 1;
       noiseGain.gain.value = 0;
       saturation.oversample = "2x";
       configureCompressor(compressor, 0);
 
-      source.connect(highpass).connect(lowpass).connect(saturation).connect(dropoutGain).connect(compressor).connect(masterGain).connect(context.destination);
+      this.#sourceNode.connect(highpass).connect(lowpass).connect(saturation).connect(dropoutGain).connect(compressor).connect(this.#wetGain);
       noiseHighpass.connect(noiseLowpass).connect(noiseGain).connect(dropoutGain);
 
-      this.#sourceNode = source;
       this.#highpassNode = highpass;
       this.#lowpassNode = lowpass;
       this.#dropoutGain = dropoutGain;
       this.#saturationNode = saturation;
       this.#compressorNode = compressor;
-      this.#masterGain = masterGain;
       this.#noiseHighpassNode = noiseHighpass;
       this.#noiseLowpassNode = noiseLowpass;
       this.#noiseGain = noiseGain;
       this.#graphReady = true;
       return true;
     } catch (error) {
-      logger.warn("Could not create native Web Audio graph. Falling back to direct context output.", error);
-      for (const node of nodes) {
-        try { node.disconnect?.(); } catch (_error) {}
-      }
-      if (source) {
-        try { source.disconnect?.(); } catch (_error) {}
-        try { source.connect(context.destination); } catch (_error) {}
-        this.#sourceNode = source;
-      }
-      this.#graphReady = false;
+      logger.warn("Native DSP unavailable; retaining dry output.", error);
       return false;
     }
-  }
-
-  #getAudioContext() {
-    const AudioContextClass = globalThis.AudioContext ?? globalThis.webkitAudioContext;
-    if (!AudioContextClass) return null;
-
-    if (!NativeAudioHandle.#context || NativeAudioHandle.#context.state === "closed") {
-      NativeAudioHandle.#context = new AudioContextClass();
-    }
-
-    return NativeAudioHandle.#context;
   }
 
   #ensureNoiseSource(context) {
@@ -546,7 +549,8 @@ export class NativeAudioHandle {
 
   #startDynamicEffects(profile = null, playbackRate = this.#basePlaybackRate) {
     this.#stopDynamicEffects({ keepGraph: true, keepNoise: true });
-    if (!profile?.enabled) return;
+    if (!profile?.enabled || !this.effectsState.enabled) return;
+    if (this.effectsState.noise > 0) this.#ensureNoiseSource(this.#sourceNode.context);
 
     const wow = clampNumber(profile.wowFlutter, 0, 1, 0);
     const toneWobble = clampNumber(profile.toneWobble, 0, 1, 0);
@@ -621,13 +625,14 @@ export class NativeAudioHandle {
     }
 
     if (!keepGraph) {
-      for (const node of [this.#sourceNode, this.#highpassNode, this.#lowpassNode, this.#dropoutGain, this.#saturationNode, this.#compressorNode, this.#masterGain, this.#noiseHighpassNode, this.#noiseLowpassNode, this.#noiseGain]) {
+      for (const node of [this.#sourceNode, this.#dryGain, this.#wetGain, this.#highpassNode, this.#lowpassNode, this.#dropoutGain, this.#saturationNode, this.#compressorNode, this.#masterGain, this.#noiseHighpassNode, this.#noiseLowpassNode, this.#noiseGain]) {
         try {
           node?.disconnect?.();
         } catch (_error) {
           // Already disconnected.
         }
       }
+      this.#dryGain = this.#wetGain = null;
       this.#sourceNode = null;
       this.#highpassNode = null;
       this.#lowpassNode = null;
@@ -638,6 +643,7 @@ export class NativeAudioHandle {
       this.#noiseHighpassNode = null;
       this.#noiseLowpassNode = null;
       this.#noiseGain = null;
+      this.#noiseBuffer = null;
       this.#graphReady = false;
     }
   }
@@ -649,30 +655,43 @@ export class NativeAudioHandle {
     this.audio.playbackRate = Math.max(0.25, Math.min(4, base * wow * sync));
   }
 
-  async #fadeElementVolume(targetVolume, durationMs, { isCurrent = () => true } = {}) {
-    const duration = Math.max(0, Number(durationMs) || 0);
-    const target = Math.min(1, Math.max(0, Number(targetVolume) || 0));
-    const token = this.#fadeToken;
-    if (duration <= 0) {
-      if (token === this.#fadeToken && isCurrent() && !this.#destroyed) this.audio.volume = target;
-      return;
+  #fadeElementVolume(target, durationMs, { isCurrent }) {
+    this.#cancelFade?.();
+    const doc = globalThis.document;
+    const ms = Number(durationMs);
+    if (!Number.isFinite(ms) || ms <= 0 || doc?.visibilityState === "hidden") {
+      this.#setOutputGain(target);
+      return Promise.resolve();
     }
-
+    const attached = Boolean(this.#sourceNode);
     const start = this.audio.volume;
-    const startedAt = performance.now();
-
-    await new Promise((resolve) => {
-      const step = (now) => {
-        if (token !== this.#fadeToken || !isCurrent() || this.#destroyed) {
-          resolve();
-          return;
-        }
-        const t = Math.min(1, (now - startedAt) / duration);
-        this.audio.volume = start + (target - start) * easeInOut(t);
-        if (t >= 1) resolve();
-        else window.requestAnimationFrame(step);
+    const at = performance.now();
+    if (attached) this.#setOutputGain(target, { rampMs: ms });
+    return new Promise(resolve => {
+      let timer;
+      let settled = false;
+      const cancel = () => finish(false);
+      const finish = (snap = true) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        doc?.removeEventListener("visibilitychange", onVisibility);
+        if (this.#cancelFade === cancel) this.#cancelFade = null;
+        if (snap && isCurrent()) this.#setOutputGain(target);
+        resolve();
       };
-      window.requestAnimationFrame(step);
+      const onVisibility = () => {
+        if (doc.visibilityState === "hidden") finish();
+      };
+      const step = () => {
+        const fraction = (performance.now() - at) / ms;
+        if (!isCurrent() || fraction >= 1 || doc?.visibilityState === "hidden") return finish();
+        this.#setOutputGain(start + (target - start) * easeInOut(fraction));
+        timer = setTimeout(step, 20);
+      };
+      this.#cancelFade = cancel;
+      doc?.addEventListener("visibilitychange", onVisibility);
+      timer = setTimeout(attached ? () => finish(true) : step, attached ? ms : 20);
     });
   }
 }
@@ -705,6 +724,13 @@ function configureCompressor(node, amount = 0) {
   if (!node) return;
   const value = Math.max(0, Math.min(2, Number(amount) || 0));
   const now = node.context?.currentTime ?? 0;
+  if (!value) {
+    node.threshold?.cancelScheduledValues?.(now);
+    node.threshold?.setValueAtTime?.(0, now);
+    node.ratio?.cancelScheduledValues?.(now);
+    node.ratio?.setValueAtTime?.(1, now);
+    return;
+  }
   node.threshold?.setTargetAtTime?.(-18 - value * 16, now, 0.05);
   node.knee?.setTargetAtTime?.(18 - Math.min(value, 1.6) * 7, now, 0.05);
   node.ratio?.setTargetAtTime?.(2 + value * 7, now, 0.05);
@@ -757,6 +783,12 @@ function easeInOut(t) {
   return t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
 }
 
-function wait(ms) {
-  return new Promise((resolve) => setTimeout(resolve, Math.max(0, Number(ms) || 0)));
+function waitWithTimeout(promise, ms) {
+  let timer = null;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(resolve, Math.max(0, Number(ms) || 0));
+  });
+  return Promise.race([Promise.resolve(promise), timeout]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
 }

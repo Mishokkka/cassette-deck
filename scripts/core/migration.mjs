@@ -1,3 +1,4 @@
+import { normalizeDuration, normalizeTimestamp } from "./utils.mjs";
 import { DEFAULT_DECK_STATE, DEFAULT_LIBRARY, DEFAULT_PERMISSIONS, DEFAULT_WIDGET_STATE, SCHEMA_VERSIONS, SETTINGS } from "./constants.mjs";
 import { logger } from "./logger.mjs";
 import { getSetting, setSetting } from "./settings.mjs";
@@ -73,7 +74,7 @@ function migrateLibraryValue(raw) {
     ...source,
     schemaVersion: SCHEMA_VERSIONS.library,
     revision: Math.max(0, Number(source.revision ?? 0) || 0),
-    updatedAt: Number.isFinite(Number(source.updatedAt)) ? Number(source.updatedAt) : null,
+    updatedAt: normalizeTimestamp(source.updatedAt),
     cassettes: cassettes.map((cassette) => normalizeCassette({ ...cassette, ...migrateCassetteEffects(cassette) }))
   };
 }
@@ -83,7 +84,7 @@ function migrateDeckStateValue(raw, library) {
   const status = ["idle", "playing", "paused", "stopped"].includes(String(deck.status)) ? String(deck.status) : "idle";
   const cassette = library?.cassettes?.find?.((item) => item.id === deck.cassetteId) ?? null;
   const track = cassette?.tracks?.find?.((item) => item.id === deck.trackId) ?? null;
-  const duration = Number(track?.duration ?? deck.duration);
+  const duration = normalizeDuration(track?.duration) ?? normalizeDuration(deck.duration);
   return {
     ...deck,
     schemaVersion: SCHEMA_VERSIONS.deckState,
@@ -92,18 +93,18 @@ function migrateDeckStateValue(raw, library) {
     playbackSeq: Math.max(0, Number(deck.playbackSeq ?? deck.seq ?? 0) || 0),
     authorityEpoch: Math.max(0, Number(deck.authorityEpoch ?? 0) || 0),
     authorityUserId: deck.authorityUserId ? String(deck.authorityUserId) : null,
-    authorityHeartbeatAt: Number.isFinite(Number(deck.authorityHeartbeatAt)) ? Number(deck.authorityHeartbeatAt) : null,
+    authorityHeartbeatAt: normalizeTimestamp(deck.authorityHeartbeatAt),
     command: deck.command && typeof deck.command === "object" ? deck.command : null,
     status,
     cassetteId: deck.cassetteId ? String(deck.cassetteId) : null,
     trackId: deck.trackId ? String(deck.trackId) : null,
     trackPath: track?.path ? String(track.path) : (deck.trackPath ? String(deck.trackPath) : null),
-    startedAt: Number.isFinite(Number(deck.startedAt)) ? Number(deck.startedAt) : null,
-    pausedAt: Number.isFinite(Number(deck.pausedAt)) ? Number(deck.pausedAt) : null,
+    startedAt: normalizeTimestamp(deck.startedAt),
+    pausedAt: normalizeTimestamp(deck.pausedAt),
     offset: Math.max(0, Number(deck.offset ?? 0) || 0),
     playbackRate: normalizePlaybackRate(deck.playbackRate),
-    duration: Number.isFinite(duration) && duration > 0 ? duration : null,
-    expectedEndAt: Number.isFinite(Number(deck.expectedEndAt)) ? Number(deck.expectedEndAt) : null,
+    duration,
+    expectedEndAt: normalizeTimestamp(deck.expectedEndAt),
     volume: Math.min(1, Math.max(0, Number(deck.volume ?? 0.8) || 0)),
     lidOpen: Boolean(deck.lidOpen)
   };

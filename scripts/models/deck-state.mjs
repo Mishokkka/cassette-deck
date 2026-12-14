@@ -1,3 +1,4 @@
+import { normalizeDuration } from "../core/utils.mjs";
 export function nextSequence(deckState) {
   const seq = Number(deckState?.seq ?? 0);
   return Number.isFinite(seq) ? seq + 1 : 1;
@@ -39,7 +40,7 @@ export function expectedEndAt(deckState = {}, duration = deckState.duration, now
   const mediaDuration = Number(duration);
   if (deckState.status !== "playing" || !Number.isFinite(mediaDuration) || mediaDuration <= 0) return null;
   const remaining = Math.max(0, mediaDuration - estimateOffset(deckState, now));
-  return Number(now) + (remaining / normalizePlaybackRate(deckState.playbackRate)) * 1000;
+  return Math.max(Number(now), Number(deckState.startedAt) || 0) + (remaining / normalizePlaybackRate(deckState.playbackRate)) * 1000;
 }
 
 export function shouldAcceptNaturalEnd(payload = {}, deckState = {}, now = Date.now(), toleranceMs = 1000) {
@@ -91,11 +92,11 @@ export function normalizeTrackPath(path) {
   return value || null;
 }
 
-export function withTrackSnapshot(deckState = {}, track = null) {
+export function withTrackSnapshot(deckState = {}, track = null, { preserveDuration = false } = {}) {
   return {
     ...deckState,
     trackPath: normalizeTrackPath(track?.path),
-    duration: Number.isFinite(Number(track?.duration)) && Number(track.duration) > 0 ? Number(track.duration) : (Number.isFinite(Number(deckState.duration)) && Number(deckState.duration) > 0 ? Number(deckState.duration) : null)
+    duration: normalizeDuration(track?.duration) ?? (preserveDuration ? normalizeDuration(deckState.duration) : null)
   };
 }
 

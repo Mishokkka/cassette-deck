@@ -1,3 +1,4 @@
+import { getSharedAudioContext, resumeSharedAudioContextSync } from "./audio/shared-audio-context.mjs";
 import { DEFAULT_TRANSPORT_SFX, MODULE_ID, SETTINGS } from "../core/constants.mjs";
 import { logger } from "../core/logger.mjs";
 import { clampNumber, resolveFoundryAudioPath, resolveMaybeNumber } from "../core/utils.mjs";
@@ -22,23 +23,65 @@ export const TRANSPORT_SFX_ACTIONS = Object.freeze([
 const TRANSPORT_SFX_IDS = new Set(TRANSPORT_SFX_ACTIONS.map((action) => action.id));
 const MAX_EFFECT_INTENSITY = 5;
 
-let clickAudioContext = null;
+let sfxPersonalGain = null;
+let generation = 0;
+const buffers = new Map();
+const activeFallbacks = new Set();
+const fallbackVolumes = new WeakMap();
+
+function personalGain() {
+  return getSettingSafe(SETTINGS.personalMute, false) ? 0 : clampNumber(getSettingSafe(SETTINGS.personalVolume, 1), 0, 1.5, 1);
+}
+
+function personalBus(context) {
+  if (sfxPersonalGain?.context !== context) {
+    sfxPersonalGain = context.createGain();
+    sfxPersonalGain.connect(context.destination);
+  }
+  sfxPersonalGain.gain.value = personalGain();
+  return sfxPersonalGain;
+}
+
+function loadBuffer(context, url) {
+  if (buffers.has(url)) return buffers.get(url);
+  if (buffers.size >= 16) buffers.delete(buffers.keys().next().value);
+  const pending = fetch(url).then(response => {
+    if (!response.ok) throw new Error(`SFX fetch failed: ${response.status}`);
+    return response.arrayBuffer();
+  }).then(bytes => context.decodeAudioData(bytes));
+  buffers.set(url, pending);
+  pending.catch(() => {
+    if (buffers.get(url) === pending) buffers.delete(url);
+  });
+  return pending;
+}
 
 export class EffectsService {
-  static getPlaybackOptions(effects = {}) {
+  static invalidateSfxCache() {
+    generation++;
+    buffers.clear();
+  }
+
+  static refreshPersonalVolume() {
+    const value = personalGain();
+    if (sfxPersonalGain && sfxPersonalGain.context?.state !== "closed") sfxPersonalGain.gain.value = value;
+    for (const audio of activeFallbacks) audio.volume = clampNumber((fallbackVolumes.get(audio) ?? 0) * value, 0, 1, 0);
+  }
+
+  static getPlaybackOptions(effects = {}, { forceEffectsEnabled = false } = {}) {
     const presetId = String(effects?.preset || "clean");
     const base = getEffectPreset(presetId);
     const intensity = clampNumber(effects?.intensity, 0, MAX_EFFECT_INTENSITY, 1);
 
-    const effectsEnabled = getSettingSafe(SETTINGS.effectsEnabled, true);
+    const effectsEnabled = forceEffectsEnabled || getSettingSafe(SETTINGS.effectsEnabled, true);
     const fadeMs = Math.max(0, Number(getSettingSafe(SETTINGS.fadeMs, 160)) || 0);
     const clickSfx = Boolean(getSettingSafe(SETTINGS.deckClickSfx, true));
     const profile = buildNativeEffectProfile({ base, effects, intensity, effectsEnabled });
 
     return {
       preset: base.id,
-      playbackRate: resolvePlaybackRate({ base, effects, intensity }),
-      volumeMultiplier: clampNumber(effects?.volumeMultiplier, 0, 2, base.volumeMultiplier),
+      playbackRate: effectsEnabled ? resolvePlaybackRate({ base, effects, intensity }) : 1,
+      volumeMultiplier: effectsEnabled ? clampNumber(effects?.volumeMultiplier, 0, 2, base.volumeMultiplier) : 1,
       fadeInMs: fadeMs,
       fadeOutMs: fadeMs,
       clickSfx,
@@ -47,7 +90,8 @@ export class EffectsService {
   }
 
   static async playTransportClick(action = "click", { enabled = true, settingsOverride = null } = {}) {
-    if (!enabled) return false;
+    if (!enabled || !personalGain()) return false;
+    const currentGeneration = generation;
     if (!settingsOverride && !getSettingSafe(SETTINGS.deckClickSfx, true)) return false;
 
     const clickAction = normalizeTransportSfxAction(action);
@@ -56,6 +100,7 @@ export class EffectsService {
 
     if (path) {
       const played = await playAudioFile(path, resolveTransportSfxVolume(clickAction, sfx.volume));
+      if (currentGeneration !== generation || !personalGain()) return false;
       if (played) return true;
     }
 
@@ -110,8 +155,36 @@ function readTransportSfxSettings() {
 }
 
 async function playAudioFile(path, volume = DEFAULT_TRANSPORT_SFX.volume) {
-  const audio = new Audio(resolveFoundryAudioPath(path));
+  const url = resolveFoundryAudioPath(path);
+  const context = getSharedAudioContext();
+  const currentGeneration = generation;
+  if (context) {
+    try {
+      if (context.state !== "running") void resumeSharedAudioContextSync().catch(() => {});
+      const buffer = await loadBuffer(context, url);
+      if (!personalGain() || currentGeneration !== generation || context.state === "closed") return false;
+      if (context.state === "running") {
+        const source = context.createBufferSource();
+        source.buffer = buffer;
+        const gain = context.createGain();
+        gain.gain.value = volume;
+        source.connect(gain).connect(personalBus(context));
+        source.onended = () => { try { source.disconnect(); gain.disconnect(); } catch {} };
+        source.start();
+        return true;
+      }
+    } catch (error) {
+      logger.log("Web Audio click unavailable.", error);
+    }
+  }
+  if (!personalGain() || currentGeneration !== generation || !globalThis.Audio) return false;
+  const audio = new Audio(url);
+  activeFallbacks.add(audio);
+  fallbackVolumes.set(audio, volume);
   const release = () => {
+    activeFallbacks.delete(audio);
+    audio.removeEventListener?.("ended", release);
+    audio.removeEventListener?.("error", release);
     try {
       audio.pause();
       audio.removeAttribute("src");
@@ -122,7 +195,7 @@ async function playAudioFile(path, volume = DEFAULT_TRANSPORT_SFX.volume) {
   };
 
   try {
-    audio.volume = clampNumber(volume, 0, 1, DEFAULT_TRANSPORT_SFX.volume);
+    audio.volume = clampNumber(volume * personalGain(), 0, 1, 0);
     audio.preload = "auto";
     audio.addEventListener?.("ended", release, { once: true });
     audio.addEventListener?.("error", release, { once: true });
@@ -137,9 +210,18 @@ async function playAudioFile(path, volume = DEFAULT_TRANSPORT_SFX.volume) {
 
 async function playSynthClick(action = "click", volume = DEFAULT_TRANSPORT_SFX.volume) {
   try {
-    const context = getClickAudioContext();
+    const context = getSharedAudioContext();
     if (!context) return false;
-    if (context.state === "suspended") await context.resume();
+    const currentGeneration = generation;
+    if (context.state === "suspended") {
+      let timer = null;
+      const resumePromise = resumeSharedAudioContextSync().catch(() => {});
+      const timeoutPromise = new Promise((resolve) => { timer = setTimeout(resolve, 80); });
+      await Promise.race([resumePromise, timeoutPromise]).finally(() => {
+        if (timer !== null) clearTimeout(timer);
+      });
+    }
+    if (!personalGain() || currentGeneration !== generation || context.state !== "running") return false;
 
     const now = context.currentTime;
     const isSeek = action === "seekBackward" || action === "seekForward";
@@ -159,7 +241,8 @@ async function playSynthClick(action = "click", volume = DEFAULT_TRANSPORT_SFX.v
       gain.gain.exponentialRampToValueAtTime(0.0001, start + (isSeek ? 0.04 : 0.032));
 
       oscillator.connect(gain);
-      gain.connect(context.destination);
+      gain.connect(personalBus(context));
+      oscillator.onended = () => { try { oscillator.disconnect(); gain.disconnect(); } catch {} };
       oscillator.start(start);
       oscillator.stop(start + (isSeek ? 0.048 : 0.04));
     }
@@ -262,15 +345,8 @@ function resolvePlaybackRate({ base, effects, intensity }) {
 
 function getSettingSafe(key, fallback) {
   try {
-    return game.settings.get(MODULE_ID, key);
+    return game.settings.get(MODULE_ID, key) ?? fallback;
   } catch (_error) {
     return fallback;
   }
-}
-
-function getClickAudioContext() {
-  const AudioContextClass = globalThis.AudioContext ?? globalThis.webkitAudioContext;
-  if (!AudioContextClass) return null;
-  if (!clickAudioContext || clickAudioContext.state === "closed") clickAudioContext = new AudioContextClass();
-  return clickAudioContext;
 }

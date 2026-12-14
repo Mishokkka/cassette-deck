@@ -55,6 +55,8 @@ export const HOOKS = {
   deckStateChanged: "cassetteDeck.deckStateChanged",
   permissionsChanged: "cassetteDeck.permissionsChanged",
   widgetStateChanged: "cassetteDeck.widgetStateChanged",
+  effectsEnabledChanged: "cassetteDeck.effectsEnabledChanged",
+  trackDurationKnown: "cassetteDeck.trackDurationKnown",
   audioRuntimeChanged: "cassetteDeck.audioRuntimeChanged",
   audioTrackEnded: "cassetteDeck.audioTrackEnded",
   transportCommandReceived: "cassetteDeck.transportCommandReceived"
