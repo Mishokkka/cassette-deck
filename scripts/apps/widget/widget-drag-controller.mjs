@@ -1,3 +1,4 @@
+import { capturePointer } from "./widget-pointer.mjs";
 export function resolveWidgetPositionCandidate({ saved = null, volatile = null } = {}) {
   const savedLeft = Number(saved?.left);
   const savedTop = Number(saved?.top);
@@ -17,14 +18,20 @@ export class WidgetDragController {
   #savePosition;
   #setAppPosition;
   #dragState = null;
-  #dragMoveHandler = null;
-  #dragEndHandler = null;
   #volatilePosition = null;
   #moveRaf = null;
   #pendingPoint = null;
 
-  constructor({ getElement, isRendered, getSavedPosition, savePosition, setAppPosition } = {}) {
+  #bound = [];
+  #release = null;
+  #onInteractionEnd;
+  #ending = false;
+
+  get active() { return Boolean(this.#dragState || this.#ending); }
+
+  constructor({ getElement, onInteractionEnd, isRendered, getSavedPosition, savePosition, setAppPosition } = {}) {
     this.#getElement = getElement;
+    this.#onInteractionEnd = onInteractionEnd;
     this.#isRendered = isRendered;
     this.#getSavedPosition = getSavedPosition;
     this.#savePosition = savePosition;
@@ -40,26 +47,35 @@ export class WidgetDragController {
   }
 
   attach() {
-    const handle = this.#getElement?.()?.querySelector?.("[data-cd-drag-handle]");
-    if (!handle) return;
-    handle.addEventListener("pointerdown", this.#onDragStart);
+    this.detach();
+    const root = this.#getElement?.();
+    this.#bound = Array.from(root?.querySelectorAll?.("[data-cd-drag-handle]") ?? []);
+    for (const element of this.#bound) {
+      element.addEventListener("pointerdown", this.#onDragStart);
+    }
   }
 
   detach() {
-    const handle = this.#getElement?.()?.querySelector?.("[data-cd-drag-handle]");
-    handle?.removeEventListener?.("pointerdown", this.#onDragStart);
-    if (this.#dragMoveHandler) document.removeEventListener("pointermove", this.#dragMoveHandler);
-    if (this.#dragEndHandler) {
-      document.removeEventListener("pointerup", this.#dragEndHandler);
-      document.removeEventListener("pointercancel", this.#dragEndHandler);
+    for (const element of this.#bound) {
+      element.removeEventListener("pointerdown", this.#onDragStart);
     }
-    try { this.#dragState?.captureTarget?.releasePointerCapture?.(this.#dragState.pointerId); } catch (_error) {}
-    this.#dragMoveHandler = null;
-    this.#dragEndHandler = null;
-    if (this.#moveRaf !== null && typeof window.cancelAnimationFrame === "function") window.cancelAnimationFrame(this.#moveRaf);
+    this.#bound = [];
+    if (!this.#dragState) return;
+    this.#release?.();
+    this.#release = null;
+    this.#dragState.app.classList.remove("is-dragging");
+    if (this.#moveRaf !== null) window.cancelAnimationFrame?.(this.#moveRaf);
     this.#moveRaf = null;
     this.#pendingPoint = null;
     this.#dragState = null;
+  }
+
+  clampToViewport() {
+    const rect = this.#getElement?.()?.getBoundingClientRect?.();
+    if (!rect) return;
+    const point = this.#clampPosition(rect.left, rect.top, rect.width, rect.height);
+    this.#volatilePosition = point;
+    this.#setPosition(point.left, point.top);
   }
 
   applySavedPosition() {
@@ -78,8 +94,8 @@ export class WidgetDragController {
   }
 
   #onDragStart = (event) => {
-    if (event.button !== 0) return;
-    if (event.target?.closest?.("button, a, input, select, textarea, [data-no-drag]")) return;
+    if (this.active || event.button !== 0) return;
+    if (event.target?.closest?.("button, a, input, select, textarea, [role=slider], [data-no-drag], [data-cd-transcript]")) return;
     const app = this.#getElement?.();
     if (!app) return;
     const rect = app.getBoundingClientRect();
@@ -91,19 +107,14 @@ export class WidgetDragController {
       top: rect.top,
       width: rect.width,
       height: rect.height,
-      captureTarget: event.currentTarget
+      app
     };
     app.classList.add("is-dragging");
     app.style.right = "auto";
     app.style.bottom = "auto";
     app.style.left = `${Math.round(rect.left)}px`;
     app.style.top = `${Math.round(rect.top)}px`;
-    try { event.currentTarget?.setPointerCapture?.(event.pointerId); } catch (_error) {}
-    this.#dragMoveHandler = this.#onDragMove;
-    this.#dragEndHandler = this.#onDragEnd;
-    document.addEventListener("pointermove", this.#dragMoveHandler, { passive: false });
-    document.addEventListener("pointerup", this.#dragEndHandler);
-    document.addEventListener("pointercancel", this.#dragEndHandler);
+    this.#release = capturePointer(event, this.#onDragMove, this.#onDragEnd);
     event.preventDefault();
   };
 
@@ -118,29 +129,29 @@ export class WidgetDragController {
     this.#scheduleMove();
   };
 
-  #onDragEnd = async (event) => {
-    if (!this.#dragState || event.pointerId !== this.#dragState.pointerId) return;
-    if (this.#dragMoveHandler) document.removeEventListener("pointermove", this.#dragMoveHandler);
-    if (this.#dragEndHandler) {
-      document.removeEventListener("pointerup", this.#dragEndHandler);
-      document.removeEventListener("pointercancel", this.#dragEndHandler);
-    }
-    try { this.#dragState.captureTarget?.releasePointerCapture?.(this.#dragState.pointerId); } catch (_error) {}
-    this.#dragMoveHandler = null;
-    this.#dragEndHandler = null;
-    const element = this.#getElement?.();
-    element?.classList?.remove("is-dragging");
-    if (this.#moveRaf !== null && typeof window.cancelAnimationFrame === "function") window.cancelAnimationFrame(this.#moveRaf);
-    this.#moveRaf = null;
-    if (this.#pendingPoint) this.#setPosition(this.#pendingPoint.left, this.#pendingPoint.top, { syncApp: false });
-    this.#pendingPoint = null;
-    const rect = element?.getBoundingClientRect?.();
+  #onDragEnd = async () => {
+    const state = this.#dragState;
+    if (!state) return;
+    this.#release = null;
     this.#dragState = null;
-    if (!rect) return;
-    const point = this.#clampPosition(rect.left, rect.top, rect.width, rect.height);
-    this.#volatilePosition = { left: Math.round(point.left), top: Math.round(point.top) };
-    this.#setPosition(point.left, point.top, { syncApp: true });
-    await this.#savePosition?.({ left: Math.round(point.left), top: Math.round(point.top) });
+    this.#ending = true;
+    try {
+      const element = state.app;
+      element?.classList?.remove("is-dragging");
+      if (this.#moveRaf !== null && typeof window.cancelAnimationFrame === "function") window.cancelAnimationFrame(this.#moveRaf);
+      this.#moveRaf = null;
+      if (this.#pendingPoint) this.#setPosition(this.#pendingPoint.left, this.#pendingPoint.top, { syncApp: false });
+      this.#pendingPoint = null;
+      const rect = element?.getBoundingClientRect?.();
+      if (!rect) return;
+      const point = this.#clampPosition(rect.left, rect.top, rect.width, rect.height);
+      this.#volatilePosition = { left: Math.round(point.left), top: Math.round(point.top) };
+      this.#setPosition(point.left, point.top, { syncApp: true });
+      await this.#savePosition?.({ left: Math.round(point.left), top: Math.round(point.top) });
+    } finally {
+      this.#ending = false;
+      this.#onInteractionEnd?.();
+    }
   };
 
   #scheduleMove() {

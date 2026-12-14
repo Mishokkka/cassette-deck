@@ -79,7 +79,8 @@ class Context {
     this.shaper = { ...this.node(), curve: null, oversample: "none" };
     return this.shaper;
   }
-  createBiquadFilter() { return { ...this.node(), frequency: new Param(), Q: new Param() }; }
+  createDelay(maxDelayTime) { return { ...this.node(), maxDelayTime, delayTime: new Param() }; }
+  createBiquadFilter() { return { ...this.node(), frequency: new Param(), Q: new Param(), gain: new Param() }; }
   createDynamicsCompressor() {
     this.compressor = { ...this.node(), threshold: new Param(), ratio: new Param() };
     return this.compressor;

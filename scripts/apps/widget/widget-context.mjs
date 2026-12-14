@@ -59,11 +59,16 @@ export function cassetteLabelText(cassette = null) {
 }
 
 export function cassetteLabelFontStyle(cassette = null) {
+  const font = cassetteLabelFontValue(cassette);
+  return font ? `--cd-cassette-label-font:${font};` : "";
+}
+
+export function cassetteLabelFontValue(cassette = null) {
   const label = normalizeCassetteLabel(cassette?.label ?? {});
   const font = String(label.font || "").trim();
   if (!font) return "";
   const safe = font.replace(/[;{}]/g, "").replace(/"/g, '\\"');
-  return `--cd-cassette-label-font:"${safe}";`;
+  return `"${safe}"`;
 }
 
 function cassetteRelativeStyle(area = {}, size = CASSETTE_ART_SIZE) {
@@ -79,7 +84,7 @@ function buildWheelStyle(position = { x: 0, y: 0 }, wheel = CASSETTE_WHEEL_SIZE)
   return cassetteRelativeStyle({ x: position.x, y: position.y, w: wheel.width, h: wheel.height }, CASSETTE_ART_SIZE);
 }
 
-function resolveReelSpin(runtime = null, deckState = {}) {
+export function resolveReelSpin(runtime = null, deckState = {}) {
   const command = runtime?.command ?? null;
   const clickAction = String(command?.clickAction || "");
   const recentShuttle = Boolean(isShuttling(command, undefined, 80) && ["seekForward", "seekBackward", "next", "previous"].includes(clickAction));
@@ -198,7 +203,7 @@ export async function buildWidgetContext({
   const debugOverlay = game.user.isGM && Boolean(widgetState.debugOverlay);
   const calibrationMode = game.user.isGM && Boolean(widgetState.calibrationMode);
   const volumePercent = getVolumePercent?.(deckState) ?? 0;
-  const visibleCassettes = libraryOpen && canBrowseUnlocked
+  const visibleCassettes = canBrowseUnlocked
     ? getCassetteSummaries({ visibleTo: game.user })
     : [];
 
@@ -214,7 +219,6 @@ export async function buildWidgetContext({
       canSelectCassette,
       canBrowseUnlocked,
       canEjectCassette: Boolean(selectedCassette && controls.eject),
-      showLibraryShelf: canBrowseUnlocked && libraryOpen,
       showLibraryButton: canBrowseUnlocked,
       playerBodySrc: PLAYER_BODY_SRC,
       cassetteSrc: CASSETTE_SRC,

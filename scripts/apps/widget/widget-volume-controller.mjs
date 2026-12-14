@@ -1,3 +1,4 @@
+import { capturePointer } from "./widget-pointer.mjs";
 import { clampPercent, numberOrNull, volumeGainToPercent, volumePercentToGain } from "./widget-volume.mjs";
 
 export class WidgetVolumeController {
@@ -7,13 +8,19 @@ export class WidgetVolumeController {
   #previewVolume;
   #isSilentResult;
   #dragState = null;
-  #moveHandler = null;
-  #endHandler = null;
   #uiPercent = null;
   #commitSeq = 0;
 
-  constructor({ getElement, getDeckState, transportVolume, previewVolume, isSilentResult } = {}) {
+  #bound = [];
+  #release = null;
+  #onInteractionEnd;
+  #ending = false;
+
+  get active() { return Boolean(this.#dragState || this.#ending); }
+
+  constructor({ getElement, onInteractionEnd, getDeckState, transportVolume, previewVolume, isSilentResult } = {}) {
     this.#getElement = getElement;
+    this.#onInteractionEnd = onInteractionEnd;
     this.#getDeckState = getDeckState;
     this.#transportVolume = transportVolume;
     this.#previewVolume = previewVolume;
@@ -58,25 +65,27 @@ export class WidgetVolumeController {
   }
 
   attach() {
-    this.#getElement?.()?.querySelectorAll?.("[data-cd-volume-track]").forEach((element) => {
+    this.detach();
+    const root = this.#getElement?.();
+    this.#bound = Array.from(root?.querySelectorAll?.("[data-cd-volume-track]") ?? []);
+    for (const element of this.#bound) {
       element.addEventListener("pointerdown", this.#onPointerDown);
       element.addEventListener("keydown", this.#onKeyDown);
-    });
+    }
   }
 
   detach() {
-    this.#getElement?.()?.querySelectorAll?.("[data-cd-volume-track]").forEach((element) => {
+    for (const element of this.#bound) {
       element.removeEventListener("pointerdown", this.#onPointerDown);
       element.removeEventListener("keydown", this.#onKeyDown);
-    });
-    if (this.#moveHandler) document.removeEventListener("pointermove", this.#moveHandler);
-    if (this.#endHandler) {
-      document.removeEventListener("pointerup", this.#endHandler);
-      document.removeEventListener("pointercancel", this.#endHandler);
     }
-    try { this.#dragState?.track?.releasePointerCapture?.(this.#dragState.pointerId); } catch (_error) {}
-    this.#moveHandler = null;
-    this.#endHandler = null;
+    this.#bound = [];
+    if (!this.#dragState) return;
+    this.#release?.();
+    this.#release = null;
+    this.#dragState.track.classList.remove("is-dragging");
+    this.#uiPercent = this.#dragState.startValue;
+    this.#previewVolume?.(volumePercentToGain(this.#uiPercent));
     this.#dragState = null;
   }
 
@@ -119,7 +128,7 @@ export class WidgetVolumeController {
   #onPointerDown = (event) => {
     const track = event.currentTarget;
     if (!track || track.dataset.disabled === "true") return;
-    if (event.button !== 0) return;
+    if (this.active || event.button !== 0) return;
 
     event.preventDefault();
     event.stopPropagation();
@@ -128,15 +137,10 @@ export class WidgetVolumeController {
     const value = this.#valueFromPointer(event.clientY, track);
     this.#dragState = { pointerId: event.pointerId, track, value, startValue };
     track.classList.add("is-dragging");
-    try { track.setPointerCapture?.(event.pointerId); } catch (_error) {}
     this.updateThumb(value);
     this.#previewVolume?.(volumePercentToGain(value));
 
-    this.#moveHandler = this.#onPointerMove;
-    this.#endHandler = this.#onPointerUp;
-    document.addEventListener("pointermove", this.#moveHandler, { passive: false });
-    document.addEventListener("pointerup", this.#endHandler);
-    document.addEventListener("pointercancel", this.#endHandler);
+    this.#release = capturePointer(event, this.#onPointerMove, this.#onPointerUp);
   };
 
   #onPointerMove = (event) => {
@@ -152,20 +156,23 @@ export class WidgetVolumeController {
 
   #onPointerUp = async (event) => {
     const state = this.#dragState;
-    if (!state || event.pointerId !== state.pointerId) return;
-
-    if (this.#moveHandler) document.removeEventListener("pointermove", this.#moveHandler);
-    if (this.#endHandler) {
-      document.removeEventListener("pointerup", this.#endHandler);
-      document.removeEventListener("pointercancel", this.#endHandler);
-    }
-    try { state.track?.releasePointerCapture?.(state.pointerId); } catch (_error) {}
-    this.#moveHandler = null;
-    this.#endHandler = null;
-    state.track?.classList?.remove("is-dragging");
+    if (!state) return;
+    this.#release = null;
     this.#dragState = null;
-
-    await this.#commit(state.value, { silent: false, previousValue: state.startValue });
+    this.#ending = true;
+    try {
+      state.track?.classList?.remove("is-dragging");
+      if (event?.type === "pointercancel") {
+        this.#uiPercent = state.startValue;
+        this.updateThumb(state.startValue);
+        this.#previewVolume?.(volumePercentToGain(state.startValue));
+        return;
+      }
+      await this.#commit(state.value, { silent: false, previousValue: state.startValue });
+    } finally {
+      this.#ending = false;
+      this.#onInteractionEnd?.();
+    }
   };
 
   #valueFromPointer(clientY, track) {

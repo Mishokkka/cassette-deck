@@ -1,3 +1,4 @@
+import { capturePointer } from "./widget-pointer.mjs";
 export function resolveWidgetSizeCandidate({ saved = null, volatile = null } = {}) {
   const volatileWidth = Number(volatile?.width);
   if (Number.isFinite(volatileWidth) && volatileWidth > 0) return { width: volatileWidth, source: "volatile" };
@@ -17,13 +18,19 @@ export class WidgetResizeController {
   #savePosition;
   #volatileSize = null;
   #resizeState = null;
-  #moveHandler = null;
-  #endHandler = null;
   #moveRaf = null;
   #pendingWidth = null;
 
-  constructor({ getElement, isRendered, getSavedSize, saveSize, setAppPosition, savePosition } = {}) {
+  #bound = [];
+  #release = null;
+  #onInteractionEnd;
+  #ending = false;
+
+  get active() { return Boolean(this.#resizeState || this.#ending); }
+
+  constructor({ getElement, onInteractionEnd, isRendered, getSavedSize, saveSize, setAppPosition, savePosition } = {}) {
     this.#getElement = getElement;
+    this.#onInteractionEnd = onInteractionEnd;
     this.#isRendered = isRendered;
     this.#getSavedSize = getSavedSize;
     this.#saveSize = saveSize;
@@ -47,23 +54,24 @@ export class WidgetResizeController {
   }
 
   attach() {
-    const handle = this.#getElement?.()?.querySelector?.('[data-cd-resize-handle]');
-    if (!handle) return;
-    handle.addEventListener('pointerdown', this.#onResizeStart);
+    this.detach();
+    const root = this.#getElement?.();
+    this.#bound = [root?.querySelector?.("[data-cd-resize-handle]")].filter(Boolean);
+    for (const element of this.#bound) {
+      element.addEventListener("pointerdown", this.#onResizeStart);
+    }
   }
 
   detach() {
-    const handle = this.#getElement?.()?.querySelector?.('[data-cd-resize-handle]');
-    handle?.removeEventListener?.('pointerdown', this.#onResizeStart);
-    if (this.#moveHandler) document.removeEventListener('pointermove', this.#moveHandler);
-    if (this.#endHandler) {
-      document.removeEventListener('pointerup', this.#endHandler);
-      document.removeEventListener('pointercancel', this.#endHandler);
+    for (const element of this.#bound) {
+      element.removeEventListener("pointerdown", this.#onResizeStart);
     }
-    try { this.#resizeState?.captureTarget?.releasePointerCapture?.(this.#resizeState.pointerId); } catch (_error) {}
-    this.#moveHandler = null;
-    this.#endHandler = null;
-    if (this.#moveRaf !== null && typeof window.cancelAnimationFrame === "function") window.cancelAnimationFrame(this.#moveRaf);
+    this.#bound = [];
+    if (!this.#resizeState) return;
+    this.#release?.();
+    this.#release = null;
+    this.#resizeState.app.classList.remove("is-resizing");
+    if (this.#moveRaf !== null) window.cancelAnimationFrame?.(this.#moveRaf);
     this.#moveRaf = null;
     this.#pendingWidth = null;
     this.#resizeState = null;
@@ -76,7 +84,7 @@ export class WidgetResizeController {
   }
 
   #onResizeStart = (event) => {
-    if (event.button !== 0) return;
+    if (this.active || event.button !== 0) return;
     const app = this.#getElement?.();
     if (!app) return;
     const rect = app.getBoundingClientRect();
@@ -90,17 +98,12 @@ export class WidgetResizeController {
       startLeft: rect.left,
       startTop: rect.top,
       startHeight: rect.height,
-      captureTarget: event.currentTarget
+      app
     };
     this.#volatileSize = { width: startWidth };
     this.#pendingWidth = startWidth;
     app.classList.add('is-resizing');
-    try { event.currentTarget?.setPointerCapture?.(event.pointerId); } catch (_error) {}
-    this.#moveHandler = this.#onResizeMove;
-    this.#endHandler = this.#onResizeEnd;
-    document.addEventListener('pointermove', this.#moveHandler, { passive: false });
-    document.addEventListener('pointerup', this.#endHandler);
-    document.addEventListener('pointercancel', this.#endHandler);
+    this.#release = capturePointer(event, this.#onResizeMove, this.#onResizeEnd);
     event.preventDefault();
     event.stopPropagation();
   };
@@ -116,40 +119,37 @@ export class WidgetResizeController {
     this.#scheduleResize();
   };
 
-  #onResizeEnd = async (event) => {
+  #onResizeEnd = async () => {
     const state = this.#resizeState;
-    if (!state || event.pointerId !== state.pointerId) return;
-
-    if (this.#moveHandler) document.removeEventListener('pointermove', this.#moveHandler);
-    if (this.#endHandler) {
-      document.removeEventListener('pointerup', this.#endHandler);
-      document.removeEventListener('pointercancel', this.#endHandler);
-    }
-    try { state.captureTarget?.releasePointerCapture?.(state.pointerId); } catch (_error) {}
-    this.#moveHandler = null;
-    this.#endHandler = null;
-
-    const element = this.#getElement?.();
-    element?.classList?.remove('is-resizing');
-    if (this.#moveRaf !== null && typeof window.cancelAnimationFrame === "function") window.cancelAnimationFrame(this.#moveRaf);
-    this.#moveRaf = null;
-
-    // Do not read the final width back from the DOM here. A render or AppV2
-    // positioning pass can happen between the last pointermove and pointerup.
-    // The last explicit pointer-derived width is the user's actual choice.
-    const requestedWidth = Number(this.#pendingWidth ?? this.#volatileSize?.width ?? state.startWidth);
-    const width = this.#clampWidth(requestedWidth);
-    this.#pendingWidth = null;
+    if (!state) return;
+    this.#release = null;
     this.#resizeState = null;
-    this.#volatileSize = { width };
-    this.#applyWidth(width);
-    await this.#saveSize?.({ width });
+    this.#ending = true;
+    try {
+      const element = state.app;
+      element?.classList?.remove('is-resizing');
+      if (this.#moveRaf !== null && typeof window.cancelAnimationFrame === "function") window.cancelAnimationFrame(this.#moveRaf);
+      this.#moveRaf = null;
 
-    const rect = element?.getBoundingClientRect?.();
-    if (!rect) return;
-    const position = this.#clampPositionAfterResize(rect.left, rect.top, width, rect.height);
-    this.#setPosition(position.left, position.top);
-    await this.#savePosition?.({ left: position.left, top: position.top });
+      // Do not read the final width back from the DOM here. A render or AppV2
+      // positioning pass can happen between the last pointermove and pointerup.
+      // The last explicit pointer-derived width is the user's actual choice.
+      const requestedWidth = Number(this.#pendingWidth ?? this.#volatileSize?.width ?? state.startWidth);
+      const width = this.#clampWidth(requestedWidth);
+      this.#pendingWidth = null;
+      this.#volatileSize = { width };
+      this.#applyWidth(width);
+      await this.#saveSize?.({ width });
+
+      const rect = element?.getBoundingClientRect?.();
+      if (!rect) return;
+      const position = this.#clampPositionAfterResize(rect.left, rect.top, width, rect.height);
+      this.#setPosition(position.left, position.top);
+      await this.#savePosition?.({ left: position.left, top: position.top });
+    } finally {
+      this.#ending = false;
+      this.#onInteractionEnd?.();
+    }
   };
 
   #scheduleResize() {

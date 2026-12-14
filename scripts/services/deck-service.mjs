@@ -138,7 +138,7 @@ export function buildCommandFromDeckState(deckState = {}, options = {}) {
   const defaultAnchor = deckState.status === "playing"
     ? Math.max(now, startedAt ?? 0)
     : now + delayMs;
-  const seed = `${deckState.authorityEpoch}:${deckState.playbackSeq}:${deckState.cassetteId ?? "none"}:${deckState.trackId ?? "none"}`;
+  const seed = JSON.stringify([deckState.cassetteId, deckState.trackId]);
   return {
     commandId: makeCommandId(),
     revision: deckState.revision,

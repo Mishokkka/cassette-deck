@@ -83,14 +83,18 @@
   user-select: none;
 }
 
+.cd-widget [hidden] {
+  display: none !important;
+}
+
 .cd-player-shell__cassette-layer {
   position: absolute;
   z-index: 1;
   overflow: visible;
-  filter: drop-shadow(0 6px 12px rgba(0, 0, 0, 0.42));
 }
 
 .cd-player-shell__cassette-base {
+  filter: drop-shadow(0 6px 12px rgba(0, 0, 0, 0.42));
   position: absolute;
   inset: 0;
   width: 100%;
@@ -367,6 +371,11 @@
 .cd-widget--v2.is-debug .cd-player-shell__cassette-title {
   box-shadow: inset 0 0 0 2px rgba(212, 82, 67, 0.9);
   background: rgba(212, 82, 67, 0.15);
+}
+
+.cd-widget:not(.is-debug):not(.is-calibrating) .cd-debug-label,
+.cd-widget:not(.is-debug) .cd-shell-zone {
+  display: none;
 }
 
 .cd-debug-label {
