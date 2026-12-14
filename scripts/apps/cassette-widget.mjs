@@ -549,7 +549,7 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
 
   refreshFromTransportCommand(command = null) {
     this.#syncDomFromState();
-    if (command?.action === "volume" && !this.#volumeController.active) {
+    if (command?.action === "volume") {
       this.#volumeController.syncFromDeckState(command);
     }
   }
@@ -666,7 +666,7 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     this.#currentSelectedTrack = track;
     if (changed) this.#ensureDurationPreload();
     this.#ensureStrategyPreload();
-    if (!this.#volumeController.active) this.#volumeController.syncFromDeckState(state);
+    this.#volumeController.syncFromDeckState(state);
     this.#updateProgressDom();
     if (state.status !== "playing") this.#stopProgressTimer();
     else if (this.#progressTimer === null) this.#startProgressTimer();

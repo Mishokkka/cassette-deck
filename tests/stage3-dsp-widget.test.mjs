@@ -331,6 +331,7 @@ const settingsStore = {
 
 let renderBehavior = "sync";
 let renderCounter = 0;
+let nextAudioPlay = null;
 
 class FakeApplicationV2 {
   static DEFAULT_OPTIONS = {};
@@ -367,6 +368,7 @@ function setupGlobals() {
   createdImages.length = 0;
   renderBehavior = "sync";
   renderCounter = 0;
+  nextAudioPlay = null;
 
   globalThis.window = {
     innerWidth: 1440,
@@ -426,13 +428,23 @@ function setupGlobals() {
     volume = 0.8;
     currentTime = 0;
     duration = 120;
+    readyState = 4;
     playbackRate = 1;
     preservesPitch = true;
     mozPreservesPitch = true;
     webkitPreservesPitch = true;
     loop = false;
     constructor(src) { super(); this.src = src; }
-    play() { this.paused = false; return Promise.resolve(); }
+    play() {
+      if (nextAudioPlay) {
+        return Promise.resolve(nextAudioPlay(this)).then((value) => {
+          this.paused = false;
+          return value;
+        });
+      }
+      this.paused = false;
+      return Promise.resolve();
+    }
     pause() { this.paused = true; }
     load() {}
     removeAttribute() {}
@@ -949,14 +961,30 @@ test("§3.3: CassetteWidget patches state without ApplicationV2 re-render, prese
 
   // Open/close race: closeWidget during pending async render prevents late _onRender from attaching listeners
   let releaseOpen;
-  renderBehavior = () => new Promise(resolve => { releaseOpen = resolve; });
+  let listenersAfterLateOnRender = null;
+  let lateOnRenderCompleted = false;
+  renderBehavior = async (app) => {
+    await new Promise(resolve => { releaseOpen = resolve; });
+    dom = buildWidgetDomTree();
+    app.element = dom.appRoot;
+    app.rendered = true;
+    await app._onRender({}, {});
+    lateOnRenderCompleted = true;
+    listenersAfterLateOnRender = {
+      resize: windowListeners.get("resize")?.size ?? 0,
+      drag: dom.shell.getListenerCount("pointerdown"),
+      vol: dom.volTrack.getListenerCount("pointerdown")
+    };
+    return app;
+  };
   const openPromise = openWidget({ force: true, silent: true });
   const closePromise = closeWidget();
   releaseOpen();
   await openPromise;
   await closePromise;
+  assert.equal(lateOnRenderCompleted, true);
+  assert.deepEqual(listenersAfterLateOnRender, { resize: 0, drag: 0, vol: 0 });
   assert.equal(getWidget(), null);
-  assert.equal(windowListeners.get("resize")?.size ?? 0, 0);
 
   // Failed render resets widgetInstance cleanly
   renderBehavior = "throw";
@@ -975,4 +1003,195 @@ test("§3.3: CassetteWidget patches state without ApplicationV2 re-render, prese
   assert.ok(opened !== null);
   await toggleWidget();
   assert.equal(getWidget(), null);
+});
+
+test("§3.3 PR#6 regression: WidgetVolumeController applies pending newer deck volume after RPC settles and drops stale updates", async () => {
+  const root = createEl("DIV");
+  const volTrack = root.append(createEl("DIV", { attrs: { "data-cd-volume-track": "" }, rect: { left: 0, top: 0, width: 20, height: 100 } }));
+  volTrack.append(createEl("SPAN", { attrs: { "data-cd-volume-thumb": "" } }));
+
+  let deckState = { seq: 4, volume: 0.8 };
+  let resolveRpc;
+  const sentGains = [];
+  let controller;
+  let endCalls = 0;
+
+  controller = new WidgetVolumeController({
+    getElement: () => root,
+    getDeckState: () => deckState,
+    previewVolume: () => {},
+    transportVolume: (gain) => {
+      sentGains.push(gain);
+      return new Promise((resolve) => { resolveRpc = resolve; });
+    },
+    onInteractionEnd: () => { endCalls += 1; }
+  });
+  controller.attach();
+
+  // Drag to 60% (clientY = 40 -> 60%)
+  volTrack.dispatch("pointerdown", { button: 0, pointerId: 1, clientY: 50 });
+  docReg.dispatch("pointermove", { pointerId: 1, clientY: 40 });
+  const pointerUpPromise = docReg.dispatch("pointerup", { pointerId: 1 });
+  assert.equal(controller.active, true);
+
+  // Newer volume (seq: 6) arrives while seq: 5 commit is in flight; stale seq: 4 must be ignored after seq: 6
+  const expectedNewerPercent = volumeGainToPercent(0.3);
+  controller.syncFromDeckState({ seq: 6, volume: 0.3 });
+  controller.syncFromDeckState({ seq: 4, volume: 0.9 });
+  assert.equal(volTrack.dataset.volumeValue, "60");
+
+  deckState = { seq: 6, volume: 0.3 };
+  resolveRpc({ ok: true, command: { seq: 5, volume: sentGains[0] } });
+  await pointerUpPromise;
+
+  assert.equal(controller.active, false);
+  assert.equal(endCalls, 1);
+  assert.equal(controller.getUiPercent(), expectedNewerPercent);
+  assert.equal(Number(volTrack.dataset.volumeValue), expectedNewerPercent);
+
+  // Next keyboard step operates from the reconciled percent, not the stale 60%
+  const keyPromise = volTrack.dispatch("keydown", { key: "ArrowUp" });
+  resolveRpc({ ok: true, command: { seq: 7, volume: sentGains[1] } });
+  await keyPromise;
+  assert.equal(controller.getUiPercent(), Math.min(100, expectedNewerPercent + 5));
+
+  // Stale seq: 4 must NOT override committed seq: 5
+  deckState = { seq: 5, volume: 0.6 };
+  volTrack.dispatch("pointerdown", { button: 0, pointerId: 2, clientY: 40 });
+  const up2 = docReg.dispatch("pointerup", { pointerId: 2 });
+  controller.syncFromDeckState({ seq: 4, volume: 0.1 });
+  resolveRpc({ ok: true, command: { seq: 5, volume: 0.6 } });
+  await up2;
+  assert.equal(controller.getUiPercent(), 60);
+  controller.detach();
+
+  // Cancelled drag with newer pending volume converges to newer pending volume + preview
+  const previews = [];
+  const cancelCtrl = new WidgetVolumeController({
+    getElement: () => root,
+    getDeckState: () => ({ seq: 10, volume: 0.8 }),
+    previewVolume: (g) => previews.push(g),
+    transportVolume: async () => ({ ok: true })
+  });
+  cancelCtrl.attach();
+  volTrack.dispatch("pointerdown", { button: 0, pointerId: 3, clientY: 50 });
+  cancelCtrl.syncFromDeckState({ seq: 11, volume: 0.25 });
+  await docReg.dispatch("pointercancel", { pointerId: 3 });
+  const expectedCancelPercent = volumeGainToPercent(0.25);
+  assert.equal(cancelCtrl.getUiPercent(), expectedCancelPercent);
+  assert.equal(previews.at(-1), volumePercentToGain(expectedCancelPercent));
+});
+
+test("§3.1 PR#6 regression: play mutes during buffering/rejection, shuttle preserves LFO phase, and cue cleans up", async () => {
+  const ctx = getSharedAudioContext();
+  const handle = new NativeAudioHandle("audio/shuttle.mp3");
+  const ruined = EffectsService.getPlaybackOptions({ preset: "ruined", intensity: 1 });
+  await handle.play({ volume: 0.8, playbackRate: ruined.playbackRate, nativeEffects: ruined.nativeEffects });
+
+  const masterGain = ctx.gains[0];
+  assert.equal(masterGain.gain.value, 0.8);
+  const initialOscillators = [...ctx.oscillators];
+  assert.ok(initialOscillators.length >= 4);
+
+  // Shuttle preview mutes main output without stopping or disconnecting LFOs
+  let midScanGain = null;
+  nextAudioPlay = (el) => {
+    if (el !== handle.audio) midScanGain = masterGain.gain.value;
+    return Promise.resolve();
+  };
+  const shuttleRes = await handle.shuttlePreview({ fromOffset: 10, toOffset: 25, durationMs: 80, volume: 0.8, playbackRate: ruined.playbackRate });
+  assert.equal(shuttleRes.previewed, true);
+  assert.equal(midScanGain, 0);
+  assert.equal(masterGain.gain.value, 0);
+  assert.ok(initialOscillators.every(o => !o.stopped && !o.disconnected));
+
+  // Re-play with identical profile keeps output muted during buffering & preserves exact same LFO instances
+  let releasePlay;
+  nextAudioPlay = () => new Promise((resolve) => { releasePlay = resolve; });
+  const replay = handle.play({ offset: 25, volume: 0.7, playbackRate: ruined.playbackRate, nativeEffects: ruined.nativeEffects });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(masterGain.gain.value, 0);
+  handle.setVolume(0.55);
+  assert.equal(masterGain.gain.value, 0);
+  releasePlay();
+  await replay;
+  assert.equal(masterGain.gain.value, 0.55);
+  assert.equal(ctx.oscillators.length, initialOscillators.length);
+  assert.ok(initialOscillators.every(o => !o.stopped && !o.disconnected));
+
+  // Rejected play keeps output muted and stops dynamics
+  nextAudioPlay = () => Promise.reject(new Error("decode failed"));
+  await assert.rejects(() => handle.play({ offset: 30, volume: 0.7, playbackRate: ruined.playbackRate, nativeEffects: ruined.nativeEffects }));
+  assert.equal(masterGain.gain.value, 0);
+
+  // Fresh play then cue() stops LFOs cleanly and mutes output
+  nextAudioPlay = null;
+  await handle.play({ offset: 30, volume: 0.7, playbackRate: ruined.playbackRate, nativeEffects: ruined.nativeEffects });
+  await handle.cue({ offset: 5, volume: 0.7 });
+  assert.equal(masterGain.gain.value, 0);
+  assert.ok(ctx.oscillators.every(o => o.stopped && o.disconnected));
+
+  handle.destroy();
+});
+
+test("§3.1 PR#6 regression: dropout skips cutoff boost below 140Hz and restores to profile target cutoff instead of mid-ramp value", async () => {
+  const ctx = getSharedAudioContext();
+  const handle = new NativeAudioHandle("audio/dropout.mp3");
+
+  // Manual lowpass 100 Hz (<= 140 Hz) must never be boosted to 140 Hz by dropout
+  await handle.play({
+    playbackRate: 1,
+    nativeEffects: {
+      enabled: true,
+      preset: "old-tape",
+      lowpass: 100,
+      highpass: 20,
+      noise: 0,
+      saturation: 0,
+      compression: 0,
+      wowFlutter: 0,
+      toneWobble: 0,
+      dropout: 0.99,
+      dropoutDepth: 0.5,
+      dropoutHoldMs: 120
+    }
+  });
+  const lowpassNode = ctx.filters.find(f => f.type === "lowpass" && f.frequency.calls.some(c => c.v === 100));
+  lowpassNode.frequency.value = 100;
+  lowpassNode.frequency.calls.length = 0;
+  for (let i = 0; i < 10; i += 1) {
+    for (const timer of [...intervals]) timer.cb();
+  }
+  assert.equal(lowpassNode.frequency.calls.length, 0);
+  assert.equal(lowpassNode.frequency.value, 100);
+
+  // Dropout occurring while lowpass cutoff.value is still ramping (3174 Hz toward 950 Hz) must recover to 950 Hz
+  await handle.refreshEffects({
+    playbackRate: 1,
+    nativeEffects: {
+      enabled: true,
+      preset: "ruined",
+      lowpass: 950,
+      highpass: 200,
+      noise: 0,
+      saturation: 0,
+      compression: 0,
+      wowFlutter: 0,
+      toneWobble: 0,
+      dropout: 0.99,
+      dropoutDepth: 0.5,
+      dropoutHoldMs: 120
+    }
+  });
+  lowpassNode.frequency.value = 3174;
+  lowpassNode.frequency.calls.length = 0;
+  for (let i = 0; i < 10; i += 1) {
+    for (const timer of [...intervals]) timer.cb();
+  }
+  const ramps = lowpassNode.frequency.calls.filter(c => c.op === "ramp");
+  assert.ok(ramps.length >= 2);
+  assert.ok(ramps[0].v < 950 && ramps[0].v >= 140);
+  assert.equal(ramps.at(-1).v, 950);
+
+  handle.destroy();
 });

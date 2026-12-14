@@ -12,6 +12,7 @@ export class NativeAudioHandle {
   #durationHandler;
   #attachmentAttempted = false;
   #effectsGeneration = 0;
+  #startingPlay = false;
 
   get outputState() {
     if (!this.#sourceNode) return "direct";
@@ -136,7 +137,8 @@ export class NativeAudioHandle {
     }
     this.audio.pause();
     this.volume = clampNumber(volume, 0, 1, 0.8);
-    this.#setOutputGain(fadeInMs > 0 ? 0 : this.volume);
+    this.#startingPlay = true;
+    this.#setOutputGain(0);
     this.audio.loop = loop;
     this.#basePlaybackRate = playbackRate;
     window.clearTimeout(this.#syncNudgeTimer);
@@ -174,10 +176,14 @@ export class NativeAudioHandle {
         }).catch(error => logger.log("Deferred DSP unavailable.", error));
       }
       if (effectsGeneration === this.#effectsGeneration) this.#startDynamicEffects(nativeEffects);
+      this.#startingPlay = false;
       if (fadeInMs > 0) await this.#fadeElementVolume(this.volume, fadeInMs, { isCurrent: owns });
+      else this.#setOutputGain(this.volume);
       return owns() ? { ok: true } : { ok: true, ignored: true };
     } catch (error) {
       if (!owns()) return { ok: true, ignored: true };
+      this.#startingPlay = false;
+      this.#setOutputGain(0);
       this.#stopDynamicEffects({ keepGraph: true });
       throw error;
     }
@@ -186,7 +192,7 @@ export class NativeAudioHandle {
   setVolume(volume = 0.8) {
     this.#cancelFade?.();
     this.volume = clampNumber(volume, 0, 1, 0);
-    this.#setOutputGain(this.volume);
+    if (!this.#startingPlay) this.#setOutputGain(this.volume);
   }
 
   #setOutputGain(value, { rampMs = 0 } = {}) {
@@ -216,6 +222,7 @@ export class NativeAudioHandle {
   async #halt({ fadeOutMs = 0, isCurrent = () => true }, reset) {
     this.#cancelFade?.();
     this.#cancelPendingSeek?.();
+    this.#startingPlay = false;
     const token = ++this.#playToken;
     const owns = () => isCurrent() && !this.#destroyed && token === this.#playToken;
     if (fadeOutMs > 0 && this.playing) await this.#fadeElementVolume(0, fadeOutMs, { isCurrent: owns });
@@ -229,6 +236,7 @@ export class NativeAudioHandle {
   async shuttlePreview({ fromOffset = this.currentTime, toOffset = this.currentTime, durationMs = 500, volume = this.volume, playbackRate = this.#basePlaybackRate, isCurrent = () => true } = {}) {
     this.#cancelFade?.();
     this.#cancelPendingSeek?.();
+    this.#startingPlay = false;
     const playToken = ++this.#playToken;
     const previewMs = Math.max(80, Number(durationMs) || 500);
     const start = Math.max(0, Number(fromOffset) || 0);
@@ -249,9 +257,11 @@ export class NativeAudioHandle {
 
     this.volume = normalizedVolume;
     this.audio.pause();
+    (window.clearTimeout ?? clearTimeout)(this.#syncNudgeTimer);
+    this.#syncNudgeTimer = null;
+    this.#syncRateMultiplier = 1;
     this.audio.playbackRate = normalRate;
-    this.#setOutputGain(normalizedVolume);
-    this.#stopDynamicEffects({ keepGraph: true });
+    this.#setOutputGain(0);
 
     const previewed = await this.#playAudibleShuttlePreview({
       start,
@@ -267,8 +277,7 @@ export class NativeAudioHandle {
     this.audio.pause();
     this.audio.playbackRate = normalRate;
     this.#trySetCurrentTime(target);
-    this.#setOutputGain(this.volume);
-    this.#stopDynamicEffects({ keepGraph: true });
+    this.#setOutputGain(0);
     return { ok: true, previewed, mode: previewed ? "audible-scan" : "silent-delay", fromOffset: start, toOffset: target };
   }
 
@@ -287,9 +296,11 @@ export class NativeAudioHandle {
   async cue({ offset = 0, volume = this.volume, isCurrent = () => true } = {}) {
     this.#cancelFade?.();
     this.#cancelPendingSeek?.();
+    this.#startingPlay = false;
     const playToken = ++this.#playToken;
     this.volume = Math.min(1, Math.max(0, Number(volume) || 0));
-    this.#setOutputGain(this.volume);
+    this.#stopDynamicEffects({ keepGraph: true });
+    this.#setOutputGain(0);
     await this.#ensureMetadata();
     if (!isCurrent() || this.#destroyed || playToken !== this.#playToken) return { ok: true, ignored: true };
     try {
@@ -349,6 +360,7 @@ export class NativeAudioHandle {
 
   destroy() {
     this.#destroyed = true;
+    this.#startingPlay = false;
     this.#cancelFade?.();
     this.#cancelPendingSeek?.();
     this.#playToken += 1;
@@ -676,13 +688,17 @@ export class NativeAudioHandle {
         recoveringUntil = now + attack + hold + release;
         if (this.#lowpassNode) {
           const cutoff = this.#lowpassNode.frequency;
-          const base = Math.max(140, Number(cutoff.value) || Number(profile.lowpass ?? 5000) || 5000);
-          const dip = Math.max(140, base * (0.25 + 0.75 * targetGain));
-          cutoff.cancelScheduledValues(now);
-          cutoff.setValueAtTime(base, now);
-          cutoff.linearRampToValueAtTime(dip, now + attack);
-          cutoff.setValueAtTime(dip, now + attack + hold);
-          cutoff.linearRampToValueAtTime(base, recoveringUntil);
+          const targetBase = Number(profile.lowpass ?? 0) > 0 ? Number(profile.lowpass) : 22050;
+          if (targetBase > 140) {
+            const currentFreq = Number(cutoff.value);
+            const startFreq = Number.isFinite(currentFreq) && currentFreq > 0 ? currentFreq : targetBase;
+            const dip = Math.max(140, targetBase * (0.25 + 0.75 * targetGain));
+            cutoff.cancelScheduledValues(now);
+            cutoff.setValueAtTime(startFreq, now);
+            cutoff.linearRampToValueAtTime(dip, now + attack);
+            cutoff.setValueAtTime(dip, now + attack + hold);
+            cutoff.linearRampToValueAtTime(targetBase, recoveringUntil);
+          }
         }
 
         this.#dropoutGain.gain.cancelScheduledValues(now);

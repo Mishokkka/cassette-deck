@@ -15,6 +15,7 @@ export class WidgetVolumeController {
   #release = null;
   #onInteractionEnd;
   #ending = false;
+  #pendingDeckState = null;
 
   get active() { return Boolean(this.#dragState || this.#ending); }
 
@@ -38,6 +39,18 @@ export class WidgetVolumeController {
   }
 
   syncFromDeckState(deckState = null) {
+    if (this.active) {
+      const candidate = deckState ?? this.#getDeckState?.() ?? null;
+      if (candidate) {
+        const prevSeq = Number(this.#pendingDeckState?.seq ?? 0) || 0;
+        const nextSeq = Number(candidate.seq ?? 0) || 0;
+        if (!this.#pendingDeckState || nextSeq === 0 || nextSeq >= prevSeq) {
+          this.#pendingDeckState = candidate;
+        }
+      }
+      return this.getUiPercent(candidate);
+    }
+    this.#pendingDeckState = null;
     const percent = this.#percentFromDeckState(deckState ?? this.#getDeckState?.());
     this.#uiPercent = percent;
     this.updateThumb(percent);
@@ -80,6 +93,7 @@ export class WidgetVolumeController {
       element.removeEventListener("keydown", this.#onKeyDown);
     }
     this.#bound = [];
+    this.#pendingDeckState = null;
     if (!this.#dragState) return;
     this.#release?.();
     this.#release = null;
@@ -135,6 +149,7 @@ export class WidgetVolumeController {
 
     const startValue = this.getUiPercent(this.#getDeckState?.());
     const value = this.#valueFromPointer(event.clientY, track);
+    this.#pendingDeckState = null;
     this.#dragState = { pointerId: event.pointerId, track, value, startValue };
     track.classList.add("is-dragging");
     this.updateThumb(value);
@@ -157,20 +172,39 @@ export class WidgetVolumeController {
   #onPointerUp = async (event) => {
     const state = this.#dragState;
     if (!state) return;
+    const cancelled = event?.type === "pointercancel";
+    const startSeq = Number(this.#getDeckState?.()?.seq ?? 0) || 0;
     this.#release = null;
     this.#dragState = null;
     this.#ending = true;
+    let commitResult = null;
+    if (!cancelled) this.#pendingDeckState = null;
     try {
       state.track?.classList?.remove("is-dragging");
-      if (event?.type === "pointercancel") {
-        this.#uiPercent = state.startValue;
-        this.updateThumb(state.startValue);
-        this.#previewVolume?.(volumePercentToGain(state.startValue));
+      if (cancelled) {
+        if (!this.#pendingDeckState) {
+          this.#uiPercent = state.startValue;
+          this.updateThumb(state.startValue);
+          this.#previewVolume?.(volumePercentToGain(state.startValue));
+        }
         return;
       }
-      await this.#commit(state.value, { silent: false, previousValue: state.startValue });
+      commitResult = await this.#commit(state.value, { silent: false, previousValue: state.startValue });
     } finally {
       this.#ending = false;
+      const pending = this.#pendingDeckState;
+      this.#pendingDeckState = null;
+      if (pending) {
+        const pendingSeq = Number(pending.seq ?? 0) || 0;
+        const committedSeq = Number(commitResult?.command?.seq ?? commitResult?.deckState?.seq ?? 0) || 0;
+        const shouldApply = cancelled
+          || (committedSeq > 0 && pendingSeq > 0 ? pendingSeq >= committedSeq
+            : (pendingSeq > 0 && startSeq > 0 ? pendingSeq > startSeq : true));
+        if (shouldApply) {
+          const percent = this.syncFromDeckState(pending);
+          if (cancelled) this.#previewVolume?.(volumePercentToGain(percent));
+        }
+      }
       this.#onInteractionEnd?.();
     }
   };
