@@ -1,9 +1,9 @@
 import { MODULE_TITLE, SETTINGS } from "../../core/constants.mjs";
-import { canUseControl } from "../../core/permissions.mjs";
+import { canOpenWidget, canUseControl } from "../../core/permissions.mjs";
 import { normalizeCassetteLabel } from "../../models/cassette.mjs";
 import { getSetting, getWidgetState } from "../../core/settings.mjs";
 import { clampOffset, estimateOffset } from "../../models/deck-state.mjs";
-import { getCassetteById, getCassetteSummaries } from "../../services/library-service.mjs";
+import { getCassetteById, getCassetteSummaries, isCassetteVisibleToUser } from "../../services/library-service.mjs";
 import {
   BUTTON_ASSETS,
   CASSETTE_SRC,
@@ -127,7 +127,38 @@ export function buildOverlayTools({ isGM = false, calibrationMode = false, debug
   return buttons;
 }
 
-export function buildTransportButtons({ controls, deckState, canBrowseUnlocked, areas, canvas, isMomentaryPressed }) {
+export function resolveDrawerPlacement(rect = {}, viewportWidth = 1440, { preferredWidth = 240, minWidth = 150, gap = 20, margin = 8 } = {}) {
+  const left = Number(rect?.left ?? 0) || 0;
+  const width = Math.max(0, Number(rect?.width ?? 0) || 0);
+  const right = Number.isFinite(Number(rect?.right)) ? Number(rect.right) : left + width;
+  const vw = Math.max(0, Number(viewportWidth) || 0);
+  const spaceLeft = Math.max(0, left - gap - margin);
+  const spaceRight = Math.max(0, vw - right - gap - margin);
+  const side = spaceRight > spaceLeft ? "right" : "left";
+  const availableSpace = side === "right" ? spaceRight : spaceLeft;
+  if (availableSpace >= minWidth) {
+    return { side, inset: false, maxWidth: Math.min(preferredWidth, Math.floor(availableSpace)) };
+  }
+  return { side, inset: true, maxWidth: Math.min(preferredWidth, Math.max(minWidth, Math.floor(vw - margin * 4))) };
+}
+
+export function formatTrackCounter(cassette = null, track = null) {
+  const tracks = Array.isArray(cassette?.tracks) ? cassette.tracks : [];
+  if (!cassette || !tracks.length) return "--/--";
+  const total = String(tracks.length).padStart(2, "0");
+  const index = track?.id ? tracks.findIndex((entry) => entry.id === track.id) : -1;
+  if (index < 0) return `--/${total}`;
+  return `${String(index + 1).padStart(2, "0")}/${total}`;
+}
+
+export function resolveOpenButtonState({ lidOpen = false, canBrowseUnlocked = false, canCloseLid = canBrowseUnlocked } = {}) {
+  if (lidOpen) {
+    return { action: "close-lid", title: "Закрыть крышку плеера", allowed: Boolean(canCloseLid) };
+  }
+  return { action: "open-lid", title: "Открыть крышку и показать библиотеку кассет", allowed: Boolean(canBrowseUnlocked) };
+}
+
+export function buildTransportButtons({ controls, deckState, canBrowseUnlocked, canCloseLid = canBrowseUnlocked, areas, canvas, isMomentaryPressed }) {
   const pressed = (id) => Boolean(isMomentaryPressed?.(id));
   const noAccessTitle = "Нет доступа к этой кнопке";
   const entries = [
@@ -138,7 +169,10 @@ export function buildTransportButtons({ controls, deckState, canBrowseUnlocked, 
     { id: "next", label: "NEXT", title: "Следующий трек", action: "transport-next", allowed: controls.next, pressed: pressed("next"), area: areas.buttonNext },
     { id: "stop", label: "STOP", title: "Стоп", action: "transport-stop", allowed: controls.stop, pressed: deckState.status === "stopped" || pressed("stop"), area: areas.buttonStop },
     { id: "pause", label: "PAUSE", title: "Пауза", action: "transport-pause", allowed: controls.pause, pressed: deckState.status === "paused" || pressed("pause"), area: areas.buttonPause },
-    { id: "open", label: "OPEN", title: "Открыть крышку и показать библиотеку кассет", action: "open-lid", allowed: canBrowseUnlocked, pressed: Boolean(deckState.lidOpen || pressed("open")), area: areas.buttonOpen }
+    (() => {
+      const openState = resolveOpenButtonState({ lidOpen: Boolean(deckState?.lidOpen), canBrowseUnlocked, canCloseLid });
+      return { id: "open", label: "OPEN", title: openState.title, action: openState.action, allowed: openState.allowed, pressed: Boolean(deckState.lidOpen || pressed("open")), area: areas.buttonOpen };
+    })()
   ];
 
   return entries
@@ -191,7 +225,15 @@ export async function buildWidgetContext({
   const selectedCassette = deckState.cassetteId ? getCassetteById(deckState.cassetteId) : null;
   const selectedTrack = selectedCassette?.tracks?.find((track) => track.id === deckState.trackId) ?? null;
   const canBrowseUnlocked = game.user.isGM || canUseControl("browseUnlocked");
+  const canCloseLid = game.user.isGM || canOpenWidget(game.user);
   const canSelectCassette = game.user.isGM || canUseControl("selectCassette");
+  const canViewCassette = Boolean(selectedCassette && (game.user.isGM || isCassetteVisibleToUser(selectedCassette, game.user)));
+  const transcriptText = canViewCassette ? String(selectedTrack?.transcript ?? "").trim() : "";
+  const hasTranscript = Boolean(transcriptText);
+  const trackCounter = canViewCassette ? formatTrackCounter(selectedCassette, selectedTrack) : "--/--";
+  const tickerText = !selectedCassette
+    ? "Кассета не выбрана"
+    : (canViewCassette ? (selectedTrack?.title || selectedCassette.title) : "Скрытая запись");
   const controls = buildWidgetControls(game.user);
   const duration = resolveDuration?.(selectedTrack, runtime) ?? null;
   const reelSpin = resolveReelSpin(runtime, deckState);
@@ -240,12 +282,18 @@ export async function buildWidgetContext({
       screenStyle: areaStyle(areas.screen, canvas),
       cassetteBayStyle: areaStyle(areas.cassetteBay, canvas),
       volumeTrackStyle: areaStyle(areas.volumeTrack, canvas),
-      transportButtons: buildTransportButtons({ controls, deckState, canBrowseUnlocked, areas, canvas, isMomentaryPressed }),
+      transportButtons: buildTransportButtons({ controls, deckState, canBrowseUnlocked, canCloseLid, areas, canvas, isMomentaryPressed }),
       calibrationZones: buildCalibrationZones(areas, canvas),
       overlayTools: buildOverlayTools({ isGM: game.user.isGM, calibrationMode, debugOverlay }),
       status: deckState.status,
       cassetteTitle: selectedCassette?.title ?? "Кассета не выбрана",
       trackTitle: selectedTrack?.title ?? "Нет активного трека",
+      trackCounter,
+      tickerText,
+      hasTranscript,
+      transcriptText,
+      transcriptOpen: false,
+      transcriptVisible: false,
       currentTimeLabel,
       durationLabel,
       currentTimeSlots: timeSlots(currentTimeLabel),

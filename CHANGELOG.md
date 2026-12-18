@@ -1,5 +1,33 @@
 # Changelog
 
+## 2.0.0
+
+### Stage 1 — Ядро звука, мировые настройки, очередь команд и валидатор путей
+- Добавлен единый общий `AudioContext` (`shared-audio-context.mjs`) и три явных состояния выхода `NativeAudioHandle` (`direct` / `attached-dry` / `attached-dsp`) с централизованным `#setOutputGain`.
+- Реализована общая шина `sfxPersonalGain`, дедупликация кеша SFX и мгновенный учёт `personalMute`/`personalVolume`.
+- Безопасный fade без `requestAnimationFrame` с корректной работой в фоновых вкладках и устойчивым autoplay-unlock.
+- `effectsEnabled` и `fadeMs` переведены в `scope: "world", restricted: true` с реконсиляцией через `deckCommandQueue`.
+- Запрещено ложное наследование `duration` при смене трека; исправлен таймер `expectedEndAt: null`; усилен валидатор и резолвер аудиопутей (`%23`, UTF-8, буквальный `%`, отклонение битых `%`).
+
+### Stage 2 — Сеть, серверные часы Foundry v13 и возобновляемая миграция
+- Упрощён Authority через `game.users.activeGM`, удалены кастомные сессионные токены, polling-циклы и legacy `foundry-sound-handle.mjs`.
+- Компактный `deckState` с восстановлением акустики через `buildCommandFromDeckState` и read-only `gmSyncRequest`.
+- Введены единые серверные часы Foundry (`game.time.serverTime`) и каноническая проекция позиции `projectPlaybackOffset`.
+- Страховка от пропущенных пакетов на `deckStateChanged`, фильтрация `updateUser`, защита `#endTimer`, отдельный `HOOKS.layoutOverrideChanged` и возобновляемая миграция v6 с неизменяемым pre-v6 бэкапом.
+
+### Stage 3 — Аналоговый DSP плёнки, GPU/ассеты и плавный виджет
+- Непрерывный dual-LFO Wow & Flutter на `DelayNode` с физическим бюджетом `<= 0.015s`, `preservesPitch = false` на активных эффектах, 4-секундный розово-коричневый шум с кроссфейдом стыка на 64 сэмпла, отдельная шина фона 50/100 Гц, peaking EQ теплоты и привязка просадки `lowpass` к dropout.
+- Оптимизированы 16 кнопок и `player-lid.webp` (сохранён альфа-канал и бэкап оригиналов); тень кассеты перенесена со слоя катушек на статичный `.cd-player-shell__cassette-base`.
+- Чёткая граница Patch vs Structural Render, укреплённые pointer-контроллеры (`drag`, `resize`, `calibration`, `volume`), мгновенный отклик кнопок `REW`/`FWD`, защита рендера `#renderDepth` и регрессионные фиксы mute/wet-графа/катушек.
+
+### Stage 4 — Удобство за столом, черновик редактора и предпрослушка GM
+- Добавлена кнопка кассетника в левой панели Foundry v13 (`controls.tokens.tools.cassetteDeck`) и горячая клавиша `toggleWidget` (без привязки по умолчанию, игнорируется в полях ввода).
+- Умное размещение полки кассет в более свободную сторону (`.is-drawer-right` / `.is-drawer-inset`) и полноценный переключатель физической кнопки `OPEN` (`open-lid` / `close-lid`, подсказка, `disabled`, права доступа).
+- Добавлена ретро-СССР панель под плеером со счётчиком дорожек `01/04`, плавной бегущей строкой (с `prefers-reduced-motion` и без перезапуска на пульсах громкости/прогресса) и защищённой plain-text панелью расшифровки.
+- Редактор библиотеки переведён на явную модель черновика (`#draft` + `#draftBaseRevision`) с баннером конфликта, локальными операциями над дорожками, дублированием черновика, пробросом `expectedRevision`, защитой поздних `FilePicker` callback и динамическим показом блоков доступа.
+- Добавлен изолированный `LibraryPreviewController` для локальной предпрослушки GM с живыми эффектами и личной громкостью (без влияния на мир и без закрытия общего `AudioContext`).
+- В `CassetteButtonSfxApp` добавлена проверка путей через `isSafeAudioPath`; изолирован `.cd-mini-button` в `permissions.css`, убраны дубли в `library.css`.
+
 ## 1.1.8
 
 ### Resize architecture fix

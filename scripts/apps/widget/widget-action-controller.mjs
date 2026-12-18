@@ -47,6 +47,7 @@ export class WidgetActionController {
     const root = this.#attachedRoot ?? this.#getElement?.();
     const target = event.target?.closest?.("[data-action]");
     if (!root || !target || !root.contains?.(target)) return;
+    if (target.disabled || target.getAttribute?.("aria-disabled") === "true") return;
     const action = target.dataset?.action;
     if (!action) return;
     event.preventDefault();
@@ -122,6 +123,8 @@ export class WidgetActionController {
         return callbacks.closeLid?.();
       case "select-cassette":
         return callbacks.selectCassette?.(target?.dataset?.cassetteId);
+      case "toggle-transcript":
+        return callbacks.toggleTranscript?.();
       default:
         this.#logger?.warn?.(`Unknown widget action: ${action}`);
         return null;

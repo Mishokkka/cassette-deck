@@ -8,6 +8,11 @@ import { AuthorityService } from "../core/authority.mjs";
 
 let librarySnapshotCache = null;
 let libraryWriteQueue = Promise.resolve();
+let lastWrittenRevision = null;
+
+export function getLastWrittenLibraryRevision() {
+  return lastWrittenRevision;
+}
 
 function cloneValue(value) {
   return foundry.utils.deepClone(value);
@@ -146,15 +151,21 @@ export function isCassetteVisibleToUser(cassette, user = game.user) {
 
 export async function writeLibrary(library, { expectedRevision = null } = {}) {
   requireGM();
-  if (AuthorityService.isLocalAuthority) return writeLibraryAsAuthority(library, { expectedRevision });
-
-  const authorityUserId = AuthorityService.authorityUserId;
-  if (!authorityUserId) throw codedError("No active Cassette Deck authority GM is available.", "NO_ACTIVE_GM");
-
-  // Keep the write path single-writer across multiple GM clients. The dynamic
-  // import avoids a static library-service <-> socket module cycle.
-  const { CassetteSocket } = await import("../core/socket.mjs");
-  return CassetteSocket.writeLibrary(library, { expectedRevision });
+  let saved;
+  if (AuthorityService.isLocalAuthority) {
+    saved = await writeLibraryAsAuthority(library, { expectedRevision });
+  } else {
+    const authorityUserId = AuthorityService.authorityUserId;
+    if (!authorityUserId) throw codedError("No active Cassette Deck authority GM is available.", "NO_ACTIVE_GM");
+    // Keep the write path single-writer across multiple GM clients. The dynamic
+    // import avoids a static library-service <-> socket module cycle.
+    const { CassetteSocket } = await import("../core/socket.mjs");
+    saved = await CassetteSocket.writeLibrary(library, { expectedRevision });
+  }
+  if (saved?.revision !== null && saved?.revision !== undefined && Number.isFinite(Number(saved.revision))) {
+    lastWrittenRevision = Number(saved.revision);
+  }
+  return saved;
 }
 
 export async function writeLibraryAsAuthority(library, { expectedRevision = null } = {}) {
@@ -179,26 +190,26 @@ export async function writeLibraryAsAuthority(library, { expectedRevision = null
   return run;
 }
 
-async function mutateLibrary(mutator) {
+async function mutateLibrary(mutator, { expectedRevision = null } = {}) {
   const library = readLibrary();
-  const expectedRevision = library.revision;
+  const targetRevision = expectedRevision ?? library.revision;
   const result = await mutator(library);
-  const saved = await writeLibrary(library, { expectedRevision });
+  const saved = await writeLibrary(library, { expectedRevision: targetRevision });
   return { result, library: saved };
 }
 
-export async function createCassette() {
+export async function createCassette({ expectedRevision = null } = {}) {
   requireGM();
   const { result } = await mutateLibrary((library) => {
     const cassette = createEmptyCassette();
     cassette.sort = library.cassettes.reduce((highest, item) => Math.max(highest, Number(item.sort) || 0), 0) + 10;
     library.cassettes.push(cassette);
     return cassette;
-  });
+  }, { expectedRevision });
   return result;
 }
 
-export async function duplicateCassette(cassetteData) {
+export async function duplicateCassette(cassetteData, { expectedRevision = null } = {}) {
   requireGM();
   const source = typeof cassetteData === "string" ? getCassetteById(cassetteData) : normalizeCassette(cassetteData);
   if (!source) throw codedError("Cassette not found.", "NOT_FOUND");
@@ -213,11 +224,11 @@ export async function duplicateCassette(cassetteData) {
     assertSafeCassette(copy);
     library.cassettes.push(copy);
     return copy;
-  });
+  }, { expectedRevision });
   return result;
 }
 
-export async function moveCassette(cassetteId, direction = 0) {
+export async function moveCassette(cassetteId, direction = 0, { expectedRevision = null } = {}) {
   requireGM();
   const { result } = await mutateLibrary((library) => {
     const index = library.cassettes.findIndex((cassette) => cassette.id === cassetteId);
@@ -228,15 +239,15 @@ export async function moveCassette(cassetteId, direction = 0) {
     library.cassettes.splice(targetIndex, 0, cassette);
     library.cassettes = library.cassettes.map((item, itemIndex) => ({ ...item, sort: (itemIndex + 1) * 10 }));
     return cassette;
-  });
+  }, { expectedRevision });
   return result;
 }
 
-export async function normalizeLibrarySort() {
+export async function normalizeLibrarySort({ expectedRevision = null } = {}) {
   requireGM();
   const { library } = await mutateLibrary((value) => {
     value.cassettes = value.cassettes.map((cassette, index) => ({ ...cassette, sort: (index + 1) * 10 }));
-  });
+  }, { expectedRevision });
   return library;
 }
 
@@ -322,11 +333,11 @@ export function previewLibraryImport(libraryData) {
   };
 }
 
-export async function importLibrary(libraryData) {
+export async function importLibrary(libraryData, { expectedRevision = null } = {}) {
   requireGM();
   const preview = previewLibraryImport(libraryData);
   const backup = foundry.utils.deepClone(preview.current);
-  const library = await writeLibrary(preview.incoming, { expectedRevision: preview.current.revision });
+  const library = await writeLibrary(preview.incoming, { expectedRevision: expectedRevision ?? preview.current.revision });
   return { ok: true, library, backup, diff: preview.diff };
 }
 

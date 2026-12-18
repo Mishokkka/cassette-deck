@@ -1,5 +1,6 @@
 import { DEFAULT_TRANSPORT_SFX, SETTINGS, TEMPLATES } from "../core/constants.mjs";
 import { getSetting, setSetting } from "../core/settings.mjs";
+import { isSafeAudioPath } from "../models/validators.mjs";
 import { EffectsService, normalizeTransportSfxSettings, TRANSPORT_SFX_ACTIONS } from "../services/effects-service.mjs";
 
 const AppApi = globalThis.foundry?.applications?.api ?? {};
@@ -36,18 +37,42 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
       enabled,
       fallbackSynth: Boolean(sfx.fallbackSynth),
       volume: Math.round(Number(sfx.volume ?? DEFAULT_TRANSPORT_SFX.volume) * 100),
-      actions: TRANSPORT_SFX_ACTIONS.map((action) => ({
-        ...action,
-        path: sfx.actions?.[action.id] ?? ""
-      }))
+      actions: TRANSPORT_SFX_ACTIONS.map((action) => {
+        const path = sfx.actions?.[action.id] ?? "";
+        return {
+          ...action,
+          path,
+          pathIsInvalid: Boolean(path) && !isSafeAudioPath(path, { allowRemote: false })
+        };
+      })
     };
   }
 
   async _onRender(context, options) {
     await super._onRender(context, options);
     this.element.removeEventListener("click", this.#onActionClick);
+    this.element.removeEventListener("input", this.#onPathChange);
+    this.element.removeEventListener("change", this.#onPathChange);
     this.element.addEventListener("click", this.#onActionClick);
+    this.element.addEventListener("input", this.#onPathChange);
+    this.element.addEventListener("change", this.#onPathChange);
   }
+
+  #setRowInvalid(row, invalid) {
+    if (!row) return;
+    const isInvalid = Boolean(invalid);
+    row.classList?.toggle("is-invalid", isInvalid);
+    const warning = row.querySelector?.("[data-sfx-warning]");
+    if (warning) warning.hidden = !isInvalid;
+  }
+
+  #onPathChange = (event) => {
+    const input = event.target?.closest?.("[data-sfx-path]");
+    if (!input || !this.element?.contains?.(input)) return;
+    const path = String(input.value || "").trim();
+    const invalid = Boolean(path) && !isSafeAudioPath(path, { allowRemote: false });
+    this.#setRowInvalid(input.closest?.("[data-sfx-row]"), invalid);
+  };
 
   #onActionClick = async (event) => {
     const button = event.target?.closest?.("[data-action]");
@@ -70,8 +95,18 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
     const formData = new FormData(form);
     const actions = {};
 
+    const invalidIds = [];
     for (const action of TRANSPORT_SFX_ACTIONS) {
-      actions[action.id] = String(formData.get(`sfx.${action.id}`) || "").trim();
+      const path = String(formData.get(`sfx.${action.id}`) || "").trim();
+      actions[action.id] = path;
+      const invalid = Boolean(path) && !isSafeAudioPath(path, { allowRemote: false });
+      if (invalid) invalidIds.push(action.id);
+      const row = Array.from(form.querySelectorAll?.("[data-sfx-row]") ?? []).find((node) => node.dataset?.sfxAction === action.id);
+      this.#setRowInvalid(row, invalid);
+    }
+    if (invalidIds.length) {
+      ui.notifications.error(`Cassette Deck: небезопасный или неподдерживаемый путь SFX (${invalidIds.join(", ")}).`);
+      return false;
     }
 
     const volume = Math.min(1, Math.max(0, Number(formData.get("volume") || 70) / 100));
@@ -98,6 +133,11 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
     const formData = new FormData(form);
     const actions = {};
     for (const entry of TRANSPORT_SFX_ACTIONS) actions[entry.id] = String(formData.get(`sfx.${entry.id}`) || "").trim();
+    const selectedPath = actions[action] ?? "";
+    if (selectedPath && !isSafeAudioPath(selectedPath, { allowRemote: false })) {
+      ui.notifications.warn("Cassette Deck: проверка не выполнена — небезопасный или неподдерживаемый путь SFX.");
+      return false;
+    }
     const volume = Math.min(1, Math.max(0, Number(formData.get("volume") || 70) / 100));
     const fallbackSynth = formData.get("fallbackSynth") === "on";
     await EffectsService.playTransportClick(action, {
@@ -116,7 +156,10 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
       type: "audio",
       current: input.value || "",
       callback: (path) => {
+        if (!this.rendered || !row?.isConnected) return;
         input.value = path;
+        const cleanPath = String(path || "").trim();
+        this.#setRowInvalid(row, Boolean(cleanPath) && !isSafeAudioPath(cleanPath, { allowRemote: false }));
         input.dispatchEvent(new Event("change", { bubbles: true }));
       }
     }).render(picker ? { force: true } : true);
@@ -126,11 +169,14 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
     const input = row?.querySelector?.("[data-sfx-path]");
     if (!input) return;
     input.value = "";
+    this.#setRowInvalid(row, false);
     input.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
   async _preClose(options) {
     this.element?.removeEventListener?.("click", this.#onActionClick);
+    this.element?.removeEventListener?.("input", this.#onPathChange);
+    this.element?.removeEventListener?.("change", this.#onPathChange);
     await super._preClose?.(options);
   }
 }
