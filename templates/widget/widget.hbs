@@ -3,22 +3,17 @@
     <section class="cd-player-shell" data-cd-drag-handle>
       <img class="cd-player-shell__body" src="{{playerBodySrc}}" alt="МСЭ Музыка-24">
 
-      {{#if hasCassetteLayer}}
-        <div class="cd-player-shell__cassette-layer" style="{{cassetteLayerStyle}}">
+        <div class="cd-player-shell__cassette-layer" style="{{cassetteLayerStyle}}" {{#unless hasCassetteLayer}}hidden{{/unless}}>
           <img class="cd-cassette-wheel {{cassetteWheelClass}}" src="{{cassetteWheelSrc}}" alt="" aria-hidden="true" style="{{cassetteWheelLeftStyle}};--cd-wheel-duration:{{cassetteWheelDurationMs}}ms;">
           <img class="cd-cassette-wheel {{cassetteWheelClass}}" src="{{cassetteWheelSrc}}" alt="" aria-hidden="true" style="{{cassetteWheelRightStyle}};--cd-wheel-duration:{{cassetteWheelDurationMs}}ms;">
           <img class="cd-player-shell__cassette-base" src="{{cassetteSrc}}" alt="{{cassetteTitle}}">
         </div>
-        <div class="cd-player-shell__cassette-title" style="{{cassetteTitleStyle}}" data-cd-cassette-title>
+        <div class="cd-player-shell__cassette-title" style="{{cassetteTitleStyle}}" data-cd-cassette-title {{#unless hasCassetteLayer}}hidden{{/unless}}>
           <span class="cd-cassette-label-text" data-cd-cassette-title-text>{{cassetteLabelText}}</span>
         </div>
-      {{/if}}
 
-      {{#if lidOpen}}
-        <img class="cd-player-shell__lid cd-player-shell__lid--open" src="{{lidOpenSrc}}" alt="Крышка кассетника открыта" style="{{lidOpenStyle}}">
-      {{else}}
-        <img class="cd-player-shell__lid cd-player-shell__lid--closed" src="{{lidClosedSrc}}" alt="Крышка кассетника закрыта" style="{{lidClosedStyle}}">
-      {{/if}}
+      <img class="cd-player-shell__lid cd-player-shell__lid--open" src="{{lidOpenSrc}}" alt="Крышка кассетника открыта" style="{{lidOpenStyle}}" {{#unless lidOpen}}hidden{{/unless}}>
+      <img class="cd-player-shell__lid cd-player-shell__lid--closed" src="{{lidClosedSrc}}" alt="Крышка кассетника закрыта" style="{{lidClosedStyle}}" {{#if lidOpen}}hidden{{/if}}>
 
       {{#if showLibraryButton}}
         <div class="cd-player-shell__toolbar cd-player-shell__toolbar--library" data-no-drag>
@@ -49,8 +44,8 @@
         </button>
       </div>
 
-      {{#if showLibraryShelf}}
-        <aside class="cd-library-drawer {{#if libraryOpen}}is-open{{/if}}" aria-label="Доступные кассеты" data-no-drag>
+      {{#if canBrowseUnlocked}}
+        <aside class="cd-library-drawer {{#if libraryOpen}}is-open{{/if}}" aria-label="Доступные кассеты" data-no-drag {{#unless libraryOpen}}inert{{/unless}}>
           <div class="cd-library-drawer__header">
             <div class="cd-library-drawer__actions">
               {{#if isGM}}
@@ -58,20 +53,17 @@
                   <i class="fa-solid fa-folder-open"></i>
                 </button>
               {{/if}}
-              {{#if canEjectCassette}}
-                <button type="button" class="cd-mini-button" data-action="transport-eject" title="Извлечь текущую кассету">
+              {{#if controls.eject}}
+                <button type="button" class="cd-mini-button" data-action="transport-eject" title="Извлечь текущую кассету" {{#unless canEjectCassette}}hidden{{/unless}}>
                   <i class="fa-solid fa-eject"></i>
                 </button>
               {{/if}}
-              {{#if lidOpen}}
-                <button type="button" class="cd-mini-button cd-lid-close-button" data-action="close-lid" title="Закрыть физическую крышку плеера">
+                <button type="button" class="cd-mini-button cd-lid-close-button" data-action="close-lid" title="Закрыть физическую крышку плеера" {{#unless lidOpen}}hidden{{/unless}}>
                   <i class="fa-solid fa-door-closed"></i> Закрыть крышку
                 </button>
-              {{else}}
-                <button type="button" class="cd-mini-button cd-lid-close-button" data-action="open-lid" title="Открыть физическую крышку плеера">
+                <button type="button" class="cd-mini-button cd-lid-close-button" data-action="open-lid" title="Открыть физическую крышку плеера" {{#if lidOpen}}hidden{{/if}}>
                   <i class="fa-solid fa-door-open"></i> Открыть крышку
                 </button>
-              {{/if}}
             </div>
           </div>
 
@@ -83,7 +75,7 @@
                     <span class="cd-widget-cassette__title">{{title}}</span>
                   </button>
                 {{else}}
-                  <div class="cd-widget-cassette {{#if selected}}is-selected{{/if}}" title="{{title}}">
+                  <div class="cd-widget-cassette {{#if selected}}is-selected{{/if}}" data-cassette-id="{{id}}" title="{{title}}">
                     <span class="cd-widget-cassette__title">{{title}}</span>
                   </div>
                 {{/if}}
@@ -135,14 +127,14 @@
             aria-valuenow="{{volumePercent}}"
           >
             <span class="cd-player-shell__volume-thumb" data-cd-volume-thumb style="top: {{volumeThumbTop}}%;"></span>
-            {{#if debugOverlay}}<span class="cd-debug-label">VOLUME</span>{{/if}}
+            {{#if isGM}}<span class="cd-debug-label">VOLUME</span>{{/if}}
           </div>
         {{/if}}
 
         {{#each transportButtons}}
           <button
             type="button"
-            class="cd-shell-button {{#if pressed}}is-pressed{{/if}} {{#if disabled}}is-disabled{{/if}} {{#if asset}}has-image{{/if}} {{#if ../debugOverlay}}is-debug{{/if}}"
+            class="cd-shell-button {{#if pressed}}is-pressed{{/if}} {{#if disabled}}is-disabled{{/if}} {{#if asset}}has-image{{/if}}"
             data-action="{{action}}"
             data-button-id="{{id}}"
             data-normal-src="{{normalAsset}}"
@@ -154,11 +146,11 @@
             {{#if asset}}
               <img class="cd-shell-button__image" src="{{asset}}" alt="{{title}}">
             {{/if}}
-            {{#if ../debugOverlay}}<span class="cd-debug-label">{{label}}</span>{{/if}}
+            {{#if ../isGM}}<span class="cd-debug-label">{{label}}</span>{{/if}}
           </button>
         {{/each}}
 
-        {{#if showCassetteBayDebug}}
+        {{#if isGM}}
           <div class="cd-shell-zone" style="{{cassetteBayStyle}}">
             <span class="cd-debug-label">CASSETTE BAY</span>
           </div>

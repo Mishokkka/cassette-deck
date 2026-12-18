@@ -1,4 +1,13 @@
+import { capturePointer } from "./widget-pointer.mjs";
 import { clampPercent, numberOrNull, volumeGainToPercent, volumePercentToGain } from "./widget-volume.mjs";
+
+function pickNewerDeckState(current, candidate) {
+  if (!candidate) return current ?? null;
+  if (!current) return candidate;
+  const prevSeq = Number(current.seq ?? 0) || 0;
+  const nextSeq = Number(candidate.seq ?? 0) || 0;
+  return nextSeq === 0 || nextSeq >= prevSeq ? candidate : current;
+}
 
 export class WidgetVolumeController {
   #getElement;
@@ -6,18 +15,27 @@ export class WidgetVolumeController {
   #transportVolume;
   #previewVolume;
   #isSilentResult;
+  #canStart;
   #dragState = null;
-  #moveHandler = null;
-  #endHandler = null;
   #uiPercent = null;
   #commitSeq = 0;
 
-  constructor({ getElement, getDeckState, transportVolume, previewVolume, isSilentResult } = {}) {
+  #bound = [];
+  #release = null;
+  #onInteractionEnd;
+  #ending = false;
+  #pendingDeckState = null;
+
+  get active() { return Boolean(this.#dragState || this.#ending); }
+
+  constructor({ getElement, onInteractionEnd, getDeckState, transportVolume, previewVolume, isSilentResult, canStart } = {}) {
     this.#getElement = getElement;
+    this.#onInteractionEnd = onInteractionEnd;
     this.#getDeckState = getDeckState;
     this.#transportVolume = transportVolume;
     this.#previewVolume = previewVolume;
     this.#isSilentResult = isSilentResult;
+    this.#canStart = canStart;
   }
 
   get dragging() {
@@ -31,6 +49,12 @@ export class WidgetVolumeController {
   }
 
   syncFromDeckState(deckState = null) {
+    if (this.active) {
+      const candidate = deckState ?? this.#getDeckState?.() ?? null;
+      this.#pendingDeckState = pickNewerDeckState(this.#pendingDeckState, candidate);
+      return this.getUiPercent(candidate);
+    }
+    this.#pendingDeckState = null;
     const percent = this.#percentFromDeckState(deckState ?? this.#getDeckState?.());
     this.#uiPercent = percent;
     this.updateThumb(percent);
@@ -58,29 +82,50 @@ export class WidgetVolumeController {
   }
 
   attach() {
-    this.#getElement?.()?.querySelectorAll?.("[data-cd-volume-track]").forEach((element) => {
+    this.detach();
+    const root = this.#getElement?.();
+    this.#bound = Array.from(root?.querySelectorAll?.("[data-cd-volume-track]") ?? []);
+    for (const element of this.#bound) {
       element.addEventListener("pointerdown", this.#onPointerDown);
       element.addEventListener("keydown", this.#onKeyDown);
-    });
+    }
   }
 
   detach() {
-    this.#getElement?.()?.querySelectorAll?.("[data-cd-volume-track]").forEach((element) => {
+    for (const element of this.#bound) {
       element.removeEventListener("pointerdown", this.#onPointerDown);
       element.removeEventListener("keydown", this.#onKeyDown);
-    });
-    if (this.#moveHandler) document.removeEventListener("pointermove", this.#moveHandler);
-    if (this.#endHandler) {
-      document.removeEventListener("pointerup", this.#endHandler);
-      document.removeEventListener("pointercancel", this.#endHandler);
     }
-    try { this.#dragState?.track?.releasePointerCapture?.(this.#dragState.pointerId); } catch (_error) {}
-    this.#moveHandler = null;
-    this.#endHandler = null;
+    this.#bound = [];
+    const pending = this.#pendingDeckState;
+    if (!this.#dragState) {
+      if (!this.#ending) this.#pendingDeckState = null;
+      return;
+    }
+    this.#pendingDeckState = null;
+    this.#release?.();
+    this.#release = null;
+    const { track, startValue, startSeq } = this.#dragState;
+    track.classList.remove("is-dragging");
     this.#dragState = null;
+    const fallback = this.#resolveFallbackState(pending, startSeq);
+    const restorePercent = fallback ? this.#percentFromDeckState(fallback) : startValue;
+    this.#uiPercent = restorePercent;
+    this.#previewVolume?.(volumePercentToGain(restorePercent));
   }
 
-  async #commit(value, { silent = false, previousValue = null } = {}) {
+  #resolveFallbackState(pending, startSeq) {
+    const pendingSeq = Number(pending?.seq ?? 0) || 0;
+    const validPending = pending && (pendingSeq === 0 || startSeq === 0 || pendingSeq >= startSeq) ? pending : null;
+    const live = this.#getDeckState?.() ?? null;
+    const liveSeq = Number(live?.seq ?? 0) || 0;
+    if (live && liveSeq > 0 && liveSeq > startSeq && liveSeq >= pendingSeq) {
+      return live;
+    }
+    return validPending;
+  }
+
+  async #commit(value, { silent = false, previousValue = null, resolveRollbackValue = null } = {}) {
     const seq = ++this.#commitSeq;
     const rollbackValue = clampPercent(previousValue, this.getUiPercent(this.#getDeckState?.()));
     const clamped = clampPercent(value, rollbackValue);
@@ -93,9 +138,10 @@ export class WidgetVolumeController {
     if (seq !== this.#commitSeq) return result;
     if (result?.ok) return result;
 
-    this.#uiPercent = rollbackValue;
-    this.updateThumb(rollbackValue);
-    this.#previewVolume?.(volumePercentToGain(rollbackValue));
+    const targetRollback = clampPercent(resolveRollbackValue?.() ?? rollbackValue, rollbackValue);
+    this.#uiPercent = targetRollback;
+    this.updateThumb(targetRollback);
+    this.#previewVolume?.(volumePercentToGain(targetRollback));
     if (!silent && !this.#isSilentResult?.(result)) {
       ui.notifications.warn(`Cassette Deck: громкость нельзя изменить (${result?.reason ?? "unknown"}).`);
     }
@@ -119,24 +165,22 @@ export class WidgetVolumeController {
   #onPointerDown = (event) => {
     const track = event.currentTarget;
     if (!track || track.dataset.disabled === "true") return;
-    if (event.button !== 0) return;
+    if (this.active || event.button !== 0 || this.#canStart?.() === false) return;
 
     event.preventDefault();
     event.stopPropagation();
 
-    const startValue = this.getUiPercent(this.#getDeckState?.());
+    const deckState = this.#getDeckState?.();
+    const startValue = this.getUiPercent(deckState);
+    const startSeq = Number(deckState?.seq ?? 0) || 0;
     const value = this.#valueFromPointer(event.clientY, track);
-    this.#dragState = { pointerId: event.pointerId, track, value, startValue };
+    this.#pendingDeckState = null;
+    this.#dragState = { pointerId: event.pointerId, track, value, startValue, startSeq };
     track.classList.add("is-dragging");
-    try { track.setPointerCapture?.(event.pointerId); } catch (_error) {}
     this.updateThumb(value);
     this.#previewVolume?.(volumePercentToGain(value));
 
-    this.#moveHandler = this.#onPointerMove;
-    this.#endHandler = this.#onPointerUp;
-    document.addEventListener("pointermove", this.#moveHandler, { passive: false });
-    document.addEventListener("pointerup", this.#endHandler);
-    document.addEventListener("pointercancel", this.#endHandler);
+    this.#release = capturePointer(event, this.#onPointerMove, this.#onPointerUp);
   };
 
   #onPointerMove = (event) => {
@@ -152,20 +196,80 @@ export class WidgetVolumeController {
 
   #onPointerUp = async (event) => {
     const state = this.#dragState;
-    if (!state || event.pointerId !== state.pointerId) return;
-
-    if (this.#moveHandler) document.removeEventListener("pointermove", this.#moveHandler);
-    if (this.#endHandler) {
-      document.removeEventListener("pointerup", this.#endHandler);
-      document.removeEventListener("pointercancel", this.#endHandler);
-    }
-    try { state.track?.releasePointerCapture?.(state.pointerId); } catch (_error) {}
-    this.#moveHandler = null;
-    this.#endHandler = null;
-    state.track?.classList?.remove("is-dragging");
+    if (!state) return;
+    const cancelled = event?.type !== "pointerup";
+    const startSeq = state.startSeq;
+    this.#release = null;
     this.#dragState = null;
-
-    await this.#commit(state.value, { silent: false, previousValue: state.startValue });
+    this.#ending = true;
+    let commitResult = null;
+    let preCommitPending = null;
+    let commitSettled = false;
+    try {
+      state.track?.classList?.remove("is-dragging");
+      if (cancelled) return;
+      preCommitPending = this.#pendingDeckState;
+      this.#pendingDeckState = null;
+      commitResult = await this.#commit(state.value, {
+        silent: false,
+        previousValue: state.startValue,
+        resolveRollbackValue: () => {
+          const fallback = this.#resolveFallbackState(
+            pickNewerDeckState(preCommitPending, this.#pendingDeckState),
+            startSeq
+          );
+          return fallback ? this.#percentFromDeckState(fallback) : state.startValue;
+        }
+      });
+      commitSettled = true;
+    } finally {
+      this.#ending = false;
+      const postCommitPending = this.#pendingDeckState;
+      this.#pendingDeckState = null;
+      if (cancelled) {
+        const fallback = this.#resolveFallbackState(postCommitPending, startSeq);
+        if (fallback) {
+          const percent = this.syncFromDeckState(fallback);
+          this.#previewVolume?.(volumePercentToGain(percent));
+        } else {
+          this.#uiPercent = state.startValue;
+          this.updateThumb(state.startValue);
+          this.#previewVolume?.(volumePercentToGain(state.startValue));
+        }
+      } else if (commitResult?.ok) {
+        const committedSeq = Number(commitResult?.command?.seq ?? commitResult?.deckState?.seq ?? 0) || 0;
+        if (committedSeq > 0) {
+          const candidate = pickNewerDeckState(preCommitPending, postCommitPending);
+          const candidateSeq = Number(candidate?.seq ?? 0) || 0;
+          if (candidate && (candidateSeq === 0 || candidateSeq >= committedSeq)) {
+            const percent = this.syncFromDeckState(candidate);
+            if (candidate === preCommitPending && !postCommitPending) {
+              this.#previewVolume?.(volumePercentToGain(percent));
+            }
+          }
+        } else if (postCommitPending) {
+          const pendingSeq = Number(postCommitPending.seq ?? 0) || 0;
+          const shouldApply = pendingSeq > 0 && startSeq > 0 ? pendingSeq > startSeq : true;
+          if (shouldApply) {
+            this.syncFromDeckState(postCommitPending);
+          }
+        }
+      } else if (!commitSettled) {
+        const fallback = this.#resolveFallbackState(
+          pickNewerDeckState(preCommitPending, postCommitPending),
+          startSeq
+        );
+        if (fallback) {
+          const percent = this.syncFromDeckState(fallback);
+          this.#previewVolume?.(volumePercentToGain(percent));
+        } else {
+          this.#uiPercent = state.startValue;
+          this.updateThumb(state.startValue);
+          this.#previewVolume?.(volumePercentToGain(state.startValue));
+        }
+      }
+      this.#onInteractionEnd?.();
+    }
   };
 
   #valueFromPointer(clientY, track) {

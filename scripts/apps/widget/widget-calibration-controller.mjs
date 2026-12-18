@@ -1,3 +1,4 @@
+import { capturePointer } from "./widget-pointer.mjs";
 import { areaStyle, roundedArea } from "./widget-layout.mjs";
 
 export class WidgetCalibrationController {
@@ -5,41 +6,50 @@ export class WidgetCalibrationController {
   #canEdit;
   #getCanvas;
   #saveArea;
+  #canStart;
   #state = null;
-  #moveHandler = null;
-  #endHandler = null;
 
-  constructor({ getElement, canEdit, getCanvas, saveArea } = {}) {
+  #bound = [];
+  #release = null;
+  #onInteractionEnd;
+  #ending = false;
+
+  get active() { return Boolean(this.#state || this.#ending); }
+
+  constructor({ getElement, onInteractionEnd, canEdit, getCanvas, saveArea, canStart } = {}) {
     this.#getElement = getElement;
+    this.#onInteractionEnd = onInteractionEnd;
     this.#canEdit = canEdit;
     this.#getCanvas = getCanvas;
     this.#saveArea = saveArea;
+    this.#canStart = canStart;
   }
 
   attach() {
+    this.detach();
     if (!this.#canEdit?.()) return;
-    this.#getElement?.()?.querySelectorAll?.("[data-cd-cal-zone]").forEach((element) => {
+    const root = this.#getElement?.();
+    this.#bound = Array.from(root?.querySelectorAll?.("[data-cd-cal-zone]") ?? []);
+    for (const element of this.#bound) {
       element.addEventListener("pointerdown", this.#onStart);
-    });
+    }
   }
 
   detach() {
-    this.#getElement?.()?.querySelectorAll?.("[data-cd-cal-zone]").forEach((element) => {
+    for (const element of this.#bound) {
       element.removeEventListener("pointerdown", this.#onStart);
-    });
-    if (this.#moveHandler) document.removeEventListener("pointermove", this.#moveHandler);
-    if (this.#endHandler) {
-      document.removeEventListener("pointerup", this.#endHandler);
-      document.removeEventListener("pointercancel", this.#endHandler);
     }
-    try { this.#state?.zone?.releasePointerCapture?.(this.#state.pointerId); } catch (_error) {}
-    this.#moveHandler = null;
-    this.#endHandler = null;
+    this.#bound = [];
+    if (!this.#state) return;
+    this.#release?.();
+    this.#release = null;
+    this.#state.zone.classList.remove("is-editing");
+    this.#state.zone.style.cssText = this.#state.initialCssText;
     this.#state = null;
   }
 
   #onStart = (event) => {
-    if (event.button !== 0) return;
+    if (this.active || event.button !== 0 || this.#canStart?.() === false) return;
     const zone = event.currentTarget;
     const shell = this.#getElement?.()?.querySelector?.(".cd-player-shell");
     const canvas = this.#getCanvas?.();
@@ -68,16 +78,12 @@ export class WidgetCalibrationController {
       startY: event.clientY,
       shellRect,
       canvas,
-      startArea
+      startArea,
+      initialCssText: zone.style.cssText
     };
 
     zone.classList.add("is-editing");
-    try { zone.setPointerCapture?.(event.pointerId); } catch (_error) {}
-    this.#moveHandler = this.#onMove;
-    this.#endHandler = this.#onEnd;
-    document.addEventListener("pointermove", this.#moveHandler, { passive: false });
-    document.addEventListener("pointerup", this.#endHandler);
-    document.addEventListener("pointercancel", this.#endHandler);
+    this.#release = capturePointer(event, this.#onMove, this.#onEnd);
   };
 
   #onMove = (event) => {
@@ -108,31 +114,33 @@ export class WidgetCalibrationController {
 
   #onEnd = async (event) => {
     const state = this.#state;
-    if (!state || event.pointerId !== state.pointerId) return;
-
-    if (this.#moveHandler) document.removeEventListener("pointermove", this.#moveHandler);
-    if (this.#endHandler) {
-      document.removeEventListener("pointerup", this.#endHandler);
-      document.removeEventListener("pointercancel", this.#endHandler);
-    }
-    try { state.zone?.releasePointerCapture?.(state.pointerId); } catch (_error) {}
-    this.#moveHandler = null;
-    this.#endHandler = null;
-    state.zone.classList.remove("is-editing");
-
-    const shell = this.#getElement?.()?.querySelector?.(".cd-player-shell");
-    if (shell && state.id) {
-      const shellRect = shell.getBoundingClientRect();
-      const zoneRect = state.zone.getBoundingClientRect();
-      const area = roundedArea({
-        x: ((zoneRect.left - shellRect.left) / shellRect.width) * state.canvas.width,
-        y: ((zoneRect.top - shellRect.top) / shellRect.height) * state.canvas.height,
-        w: (zoneRect.width / shellRect.width) * state.canvas.width,
-        h: (zoneRect.height / shellRect.height) * state.canvas.height
-      });
-      await this.#saveArea?.(state.id, area);
-    }
-
+    if (!state) return;
+    const cancelled = event?.type !== "pointerup";
+    this.#release = null;
     this.#state = null;
+    this.#ending = true;
+    try {
+      state.zone.classList.remove("is-editing");
+      if (cancelled) {
+        state.zone.style.cssText = state.initialCssText;
+        return;
+      }
+
+      const shell = this.#getElement?.()?.querySelector?.(".cd-player-shell");
+      if (shell && state.id) {
+        const shellRect = shell.getBoundingClientRect();
+        const zoneRect = state.zone.getBoundingClientRect();
+        const area = roundedArea({
+          x: ((zoneRect.left - shellRect.left) / shellRect.width) * state.canvas.width,
+          y: ((zoneRect.top - shellRect.top) / shellRect.height) * state.canvas.height,
+          w: (zoneRect.width / shellRect.width) * state.canvas.width,
+          h: (zoneRect.height / shellRect.height) * state.canvas.height
+        });
+        await this.#saveArea?.(state.id, area);
+      }
+    } finally {
+      this.#ending = false;
+      this.#onInteractionEnd?.();
+    }
   };
 }

@@ -59,7 +59,7 @@ export function registerHooks() {
         AudioEngine.scheduleStateRecovery(getDeckState());
       }
     }
-    rerenderIfRendered(getWidget());
+    getWidget()?.refreshLibrary?.();
     getLibraryApp()?.handleExternalLibraryChange?.();
     rerenderIfRendered(getDiagnosticsApp());
   });
@@ -70,7 +70,7 @@ export function registerHooks() {
       SyncService.handleDeckStateChanged(deckState);
     }
     const widget = getWidget();
-    const shouldRerenderWidget = widget?.cacheDeckState?.(deckState) !== false;
+    widget?.cacheDeckState?.(deckState);
     const preloadContextChanged = !lastDeckState
       || lastDeckState.cassetteId !== deckState?.cassetteId
       || lastDeckState.trackId !== deckState?.trackId
@@ -81,13 +81,12 @@ export function registerHooks() {
       PreloadService.invalidateWarm("deck-state-track-changed");
       void PreloadService.warmFromCurrentContext({ reason: "deck-state-track-changed" });
     }
-    if (shouldRerenderWidget) rerenderIfRendered(widget);
     rerenderIfRendered(getDiagnosticsApp());
   });
 
   Hooks.on(HOOKS.permissionsChanged, () => {
     const widget = getWidget();
-    if (widget?.rendered && !canOpenWidget(game.user)) void closeWidget();
+    if (widget && !canOpenWidget(game.user)) void closeWidget();
     else rerenderIfRendered(widget);
     rerenderIfRendered(getPermissionsApp());
     rerenderIfRendered(getDiagnosticsApp());
@@ -103,7 +102,7 @@ export function registerHooks() {
     if (!widget?.rendered) return;
 
     const action = runtime?.command?.action;
-    if (action && action !== "sync") {
+    if (action) {
       void widget.refreshFromTransportCommand?.(runtime.command);
     }
   });

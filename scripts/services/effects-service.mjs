@@ -290,6 +290,7 @@ function buildNativeEffectProfile({ base, effects, intensity, effectsEnabled }) 
     lowpass,
     highpass,
     noise: clampNumber(effects?.noise, 0, 0.32, scaleAmount(base.noise, intensity, 1.04)),
+    hum: Math.min(0.012, (base.hum ?? 0) * intensity),
     wowFlutter: clampNumber(effects?.wowFlutter, 0, 1, scaleAmount(base.wowFlutter, intensity, 1.08)),
     toneWobble: clampNumber(effects?.toneWobble, 0, 1, scaleAmount(base.toneWobble, intensity, 1.12)),
     dropout: clampNumber(effects?.dropout, 0, 0.98, scaleAmount(base.dropout, intensity, 1.2)),

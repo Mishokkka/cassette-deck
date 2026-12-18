@@ -31,6 +31,7 @@ function effectsSignature(command = {}) {
         lowpass: Number(command.nativeEffects.lowpass ?? 0) || 0,
         highpass: Number(command.nativeEffects.highpass ?? 0) || 0,
         noise: Number(command.nativeEffects.noise ?? 0) || 0,
+        hum: Number(command.nativeEffects.hum ?? 0) || 0,
         saturation: Number(command.nativeEffects.saturation ?? 0) || 0,
         compression: Number(command.nativeEffects.compression ?? 0) || 0,
         wowFlutter: Number(command.nativeEffects.wowFlutter ?? 0) || 0,

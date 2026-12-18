@@ -59,20 +59,18 @@ export class WidgetActionController {
     const callbacks = this.#callbacks;
     const key = momentary.action;
     const pending = this.#pendingSeekClicks.get(key);
-    const detail = Number(event?.detail ?? 1) || 1;
+    callbacks.pulseMomentary?.(momentary.id, momentary.duration);
 
-    if (pending || detail > 1) {
-      if (pending) window.clearTimeout?.(pending);
+    if (pending !== undefined) {
+      window.clearTimeout?.(pending);
       this.#pendingSeekClicks.delete(key);
-      callbacks.pulseMomentary?.(momentary.id, Math.max(momentary.duration ?? 520, 560));
       return callbacks.transport?.(momentary.action, { ...(momentary.options ?? {}), seconds: 30 });
     }
 
     const timer = window.setTimeout(() => {
       this.#pendingSeekClicks.delete(key);
-      callbacks.pulseMomentary?.(momentary.id, momentary.duration);
       void callbacks.transport?.(momentary.action, { ...(momentary.options ?? {}), seconds: 10 });
-    }, 220);
+    }, 190);
     this.#pendingSeekClicks.set(key, timer);
     return null;
   }

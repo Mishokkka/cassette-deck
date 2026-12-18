@@ -3,7 +3,7 @@ import { canOpenWidget } from "../core/permissions.mjs";
 import { CassetteSocket } from "../core/socket.mjs";
 import { getDeckState, getSetting, getWidgetState, setSetting, updateWidgetState } from "../core/settings.mjs";
 import { clampOffset, estimateOffset, normalizeTrackPath } from "../models/deck-state.mjs";
-import { normalizeDuration } from "../core/utils.mjs";
+import { getSharedNow, normalizeDuration } from "../core/utils.mjs";
 import { AudioEngine } from "../services/audio-engine.mjs";
 import { openLibraryApp } from "./cassette-library-app.mjs";
 import { openPermissionsApp } from "./permissions-app.mjs";
@@ -11,7 +11,8 @@ import { openDiagnosticsApp } from "./diagnostics-app.mjs";
 import { SyncService } from "../services/sync-service.mjs";
 import { PreloadService } from "../services/preload-service.mjs";
 
-import { getLayoutOverride } from "./widget/widget-layout.mjs";
+import { BUTTON_ASSETS, getLayoutOverride } from "./widget/widget-layout.mjs";
+import { getCassetteById, getCassetteSummaries, isCassetteVisibleToUser } from "../services/library-service.mjs";
 import { WidgetVolumeController } from "./widget/widget-volume-controller.mjs";
 import { WidgetDragController } from "./widget/widget-drag-controller.mjs";
 import { WidgetResizeController } from "./widget/widget-resize-controller.mjs";
@@ -22,14 +23,15 @@ import {
   effectiveDeckStateFromRuntime,
   formatTime,
   fixedTimeLabel,
-  isPureVolumeDeckStateChange,
   preloadSummaryLabel
 } from "./widget/widget-state.mjs";
-import { buildWidgetContext } from "./widget/widget-context.mjs";
+import { buildWidgetContext, cassetteLabelFontValue, cassetteLabelText, resolveReelSpin } from "./widget/widget-context.mjs";
 
 const { ApplicationV2, HandlebarsApplicationMixin } = foundry.applications.api;
 
-const TRANSIENT_REEL_RENDER_MS = 560;
+let pressedImages;
+let opening;
+let closing;
 
 let widgetInstance = null;
 export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
@@ -45,6 +47,32 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
 
   #progressTimer = null;
   #renderTimer = null;
+  #pendingRender = false;
+  #closing = false;
+  #resizeTimer = null;
+  #shuttleTimer = null;
+  #pendingClamp = false;
+  #renderDepth = 0;
+  #canStartInteraction = () => !this.#closing && this.#renderDepth === 0;
+  #interacting() {
+    return this.#dragController.active || this.#resizeController.active || this.#calibrationController.active || this.#volumeController.active;
+  }
+  #interactionEnded = () => {
+    if (this.#closing || this.#interacting()) return;
+    if (this.#pendingClamp) this.#clampViewport();
+    if (this.#pendingRender) this.requestRender({ delay: 0 });
+  };
+  #clampViewport() {
+    if (this.#closing || !this.rendered) return;
+    this.#pendingClamp = this.#interacting();
+    if (this.#pendingClamp) return;
+    this.#resizeController.applySavedSize();
+    this.#dragController.clampToViewport();
+  }
+  #onResize = () => {
+    window.clearTimeout(this.#resizeTimer);
+    this.#resizeTimer = window.setTimeout(() => this.#clampViewport(), 120);
+  };
   #momentaryTimers = new Set();
   #cachedDeckState = null;
   #lastStrategyWarmKey = null;
@@ -60,7 +88,12 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     if (document.visibilityState === "hidden") this.#stopProgressTimer();
     else this.#startProgressTimer();
   };
+  #boundFontsLoaded = () => {
+    if (!this.#closing && this.rendered) this.#fitCassetteTitle();
+  };
   #resizeController = new WidgetResizeController({
+    canStart: this.#canStartInteraction,
+    onInteractionEnd: this.#interactionEnded,
     getElement: () => this.element,
     isRendered: () => this.rendered,
     getSavedSize: () => getWidgetState().lastKnownSize,
@@ -69,6 +102,8 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     savePosition: (position) => updateWidgetState({ lastKnownPosition: position })
   });
   #dragController = new WidgetDragController({
+    canStart: this.#canStartInteraction,
+    onInteractionEnd: this.#interactionEnded,
     getElement: () => this.element,
     isRendered: () => this.rendered,
     getSavedPosition: () => getWidgetState().lastKnownPosition,
@@ -76,12 +111,16 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     setAppPosition: (position) => this.#setApplicationPosition(position)
   });
   #calibrationController = new WidgetCalibrationController({
+    canStart: this.#canStartInteraction,
+    onInteractionEnd: this.#interactionEnded,
     getElement: () => this.element,
     canEdit: () => game.user?.isGM && getWidgetState().calibrationMode,
     getCanvas: () => this.#currentPlayerCanvas,
     saveArea: (id, area) => this.#saveLayoutArea(id, area)
   });
   #volumeController = new WidgetVolumeController({
+    canStart: this.#canStartInteraction,
+    onInteractionEnd: this.#interactionEnded,
     getElement: () => this.element,
     getDeckState: () => getDeckState(),
     transportVolume: (volume) => CassetteSocket.transport("volume", { volume }),
@@ -93,7 +132,7 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     getElement: () => this.element,
     rememberPosition: () => this.#dragController.rememberCurrentPosition(),
     callbacks: {
-      close: () => this.close(),
+      close: () => closeWidget(),
       openSettings: () => this.#openSettings(),
       requestSync: () => SyncService.requestSync({ reason: "widget", notify: true }),
       openLibrary: () => openLibraryApp(),
@@ -108,11 +147,17 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
       closeLid: () => this.#closeLid(),
       selectCassette: (cassetteId) => this.#selectCassette(cassetteId),
       transport: (action, options = {}) => this.#transport(action, options),
-      pulseMomentary: (id) => this.#pulseMomentaryButton(id)
+      pulseMomentary: (id, duration) => this.#pulseMomentaryButton(id, duration)
     }
   });
 
   render(options = {}) {
+    if (this.#closing) return Promise.resolve(this);
+    if (this.#interacting()) {
+      this.#pendingRender = true;
+      return Promise.resolve(this);
+    }
+    this.#pendingRender = false;
     if (this.#renderTimer !== null) {
       window.clearTimeout(this.#renderTimer);
       this.#renderTimer = null;
@@ -124,7 +169,17 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     // passes and was the source of the repeated snap-back. Keep AppV2 at
     // width:auto and let the persisted CSS width remain authoritative.
     if (this.rendered) this.#resizeController.applySavedSize();
-    return super.render(options);
+    this.#renderDepth += 1;
+    let rendered;
+    try {
+      rendered = super.render(options);
+    } catch (error) {
+      this.#renderDepth = Math.max(0, this.#renderDepth - 1);
+      throw error;
+    }
+    return Promise.resolve(rendered).finally(() => {
+      this.#renderDepth = Math.max(0, this.#renderDepth - 1);
+    });
   }
 
   _updatePosition(position) {
@@ -135,11 +190,13 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
   }
 
   requestRender({ delay = 35 } = {}) {
-    if (!this.rendered) return;
+    if (this.#closing) return;
+    this.#pendingRender = true;
+    if (!this.rendered || this.#interacting()) return;
     if (this.#renderTimer !== null) return;
     this.#renderTimer = window.setTimeout(() => {
       this.#renderTimer = null;
-      if (this.rendered) void this.render({ force: true });
+      if (this.rendered && this.#pendingRender) void this.render({ force: true });
     }, Math.max(0, Number(delay) || 0));
   }
 
@@ -173,11 +230,12 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
   }
 
   #pulseMomentaryButton(id, duration = 300) {
-    this.#momentaryPressed.set(id, Date.now() + duration);
+    const expires = Date.now() + duration;
+    this.#momentaryPressed.set(id, expires);
     this.#setButtonPressedDom(id, true);
     const timer = window.setTimeout(() => {
       this.#momentaryTimers.delete(timer);
-      if (!this.#momentaryPressed.has(id)) return;
+      if (this.#momentaryPressed.get(id) !== expires) return;
       this.#momentaryPressed.delete(id);
       if (!this.rendered) return;
       this.#setButtonPressedDom(id, this.#isPersistentButtonPressed(id));
@@ -185,8 +243,7 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     this.#momentaryTimers.add(timer);
   }
 
-  #isPersistentButtonPressed(id) {
-    const state = this.#effectiveDeckState(AudioEngine.getRuntimeState());
+  #isPersistentButtonPressed(id, state = this.#effectiveDeckState()) {
     if (id === "play") return state.status === "playing";
     if (id === "pause") return state.status === "paused";
     if (id === "stop") return state.status === "stopped";
@@ -223,7 +280,24 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     return prepared.context;
   }
   async _onRender(context, options) {
+    if (this.#closing) return;
     await super._onRender(context, options);
+    if (this.#closing || !this.rendered) return;
+    if (!pressedImages && typeof Image === "function") {
+      pressedImages = Object.values(BUTTON_ASSETS).map(({ pressed }) => {
+        const image = new Image();
+        image.src = pressed;
+        return image;
+      });
+    }
+    window.removeEventListener("resize", this.#onResize);
+    window.addEventListener("resize", this.#onResize);
+    const root = this.element;
+    document.fonts?.ready?.then?.(() => {
+      if (!this.#closing && this.rendered && root === this.element) this.#fitCassetteTitle();
+    });
+    document.fonts?.removeEventListener?.("loadingdone", this.#boundFontsLoaded);
+    document.fonts?.addEventListener?.("loadingdone", this.#boundFontsLoaded);
     this.#resizeController.applySavedSize();
     this.#dragController.applySavedPosition();
     this.#dragController.attach();
@@ -236,15 +310,39 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     document.addEventListener("visibilitychange", this.#boundVisibilityChange);
 
     this.#cacheProgressDom();
-    this.#startProgressTimer();
+    this.#syncDomFromState();
     this.#ensureDurationPreload();
     this.#ensureStrategyPreload();
     this.#updateProgressDom();
     this.#volumeController.updateThumb();
     this.#attachScaleObserver();
+    if (this.#pendingRender) this.requestRender();
+  }
+
+  markClosing() {
+    this.#closing = true;
+    this.#pendingRender = false;
+    this.#pendingClamp = false;
+    if (this.#renderTimer !== null) {
+      window.clearTimeout(this.#renderTimer);
+      this.#renderTimer = null;
+    }
+    if (this.#resizeTimer !== null) {
+      window.clearTimeout(this.#resizeTimer);
+      this.#resizeTimer = null;
+    }
+    if (this.#shuttleTimer !== null) {
+      window.clearTimeout(this.#shuttleTimer);
+      this.#shuttleTimer = null;
+    }
+    this.#stopProgressTimer();
+    this.#detachScaleObserver();
   }
 
   async _preClose(options) {
+    this.markClosing();
+    window.removeEventListener("resize", this.#onResize);
+    document.fonts?.removeEventListener?.("loadingdone", this.#boundFontsLoaded);
     this.#stopProgressTimer();
     if (this.#renderTimer !== null) window.clearTimeout(this.#renderTimer);
     this.#renderTimer = null;
@@ -381,7 +479,7 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
   async #toggleLibrary() {
     const current = getWidgetState();
     await updateWidgetState({ browserOpen: !current.browserOpen });
-    await this.render({ force: true });
+    this.#syncDomFromState();
   }
 
   async #openLid() {
@@ -394,7 +492,7 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     }
 
     await updateWidgetState({ browserOpen: true });
-    await this.render({ force: true });
+    this.#syncDomFromState();
     return result;
   }
 
@@ -403,27 +501,27 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     if (!result?.ok && !this.#isSilentPermissionResult(result)) {
       ui.notifications.warn(`Cassette Deck: крышку нельзя закрыть (${result?.reason ?? "unknown"}).`);
     }
-    await this.render({ force: true });
+    this.#syncDomFromState();
     return result;
   }
 
   async #toggleDebugOverlay() {
     const current = getWidgetState();
     await updateWidgetState({ debugOverlay: !current.debugOverlay });
-    await this.render({ force: true });
+    this.#syncDomFromState();
   }
 
   async #toggleCalibrationMode() {
     const current = getWidgetState();
     const enabled = !current.calibrationMode;
     await updateWidgetState({ calibrationMode: enabled, debugOverlay: enabled ? true : current.debugOverlay });
-    await this.render({ force: true });
+    this.requestRender();
   }
 
   async #resetLayoutOverride() {
     await setSetting(SETTINGS.playerLayoutOverride, {});
     ui.notifications.info("Cassette Deck: layout override сброшен.");
-    await this.render({ force: true });
+    this.requestRender();
   }
 
   #exportLayoutOverride() {
@@ -451,7 +549,7 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     if (!cassetteId) return;
     const result = await CassetteSocket.selectCassette(cassetteId);
     if (result?.ok) {
-      await this.render({ force: true });
+      this.#syncDomFromState();
       if (game.user.isGM) ui.notifications.info("Cassette Deck: кассета вставлена.");
     } else if (!this.#isSilentPermissionResult(result)) {
       ui.notifications.warn(`Cassette Deck: кассету нельзя выбрать (${result?.reason ?? "unknown"}).`);
@@ -466,22 +564,130 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
   }
 
   refreshFromTransportCommand(command = null) {
-    this.#dragController.rememberCurrentPosition();
-    this.#updateProgressDom();
-    if (command?.action === "volume" && Number.isFinite(Number(command.volume))) {
+    this.#syncDomFromState();
+    if (command?.action === "volume") {
       this.#volumeController.syncFromDeckState(command);
-      return null;
     }
-    if (command?.action === "noop") return null;
+  }
 
-    this.requestRender();
-    if (["seek", "cue"].includes(String(command?.action || ""))) {
-      window.setTimeout(() => {
-        if (!this.rendered) return;
-        this.requestRender({ delay: 0 });
-      }, Math.max(TRANSIENT_REEL_RENDER_MS, Number(command?.transportDelayMs ?? 0) + 60 || TRANSIENT_REEL_RENDER_MS));
+  refreshLibrary() {
+    if (this.#closing) return;
+    if (!this.rendered) return this.requestRender();
+    if (!this.element) return;
+    const drawer = this.element.querySelector(".cd-library-drawer");
+    if (drawer) {
+      const rows = [...drawer.querySelectorAll("[data-cassette-id]")];
+      const visible = getCassetteSummaries({ visibleTo: game.user });
+      if (rows.length !== visible.length || rows.some((row, index) => row.dataset.cassetteId !== visible[index].id)) {
+        this.requestRender();
+      } else {
+        rows.forEach((row, index) => {
+          row.title = visible[index].title;
+          const titleNode = row.querySelector(".cd-widget-cassette__title");
+          if (titleNode) titleNode.textContent = row.title;
+        });
+      }
     }
-    return null;
+    this.#syncDomFromState();
+  }
+
+  #syncDomFromState() {
+    if (this.#closing || !this.rendered || !this.element) return;
+    const root = this.element;
+    const runtime = AudioEngine.getRuntimeState();
+    const state = this.#effectiveDeckState(runtime);
+    const widget = getWidgetState();
+    const cassette = state.cassetteId ? getCassetteById(state.cassetteId) : null;
+    const track = cassette?.tracks?.find?.(entry => entry.id === state.trackId) ?? null;
+    const hidden = (selector, value) => {
+      const node = root.querySelector(selector);
+      if (node) node.hidden = Boolean(value);
+    };
+    const titleBox = root.querySelector("[data-cd-cassette-title]");
+    const titleWasHidden = Boolean(titleBox?.hidden);
+    hidden(".cd-player-shell__lid--open", !state.lidOpen);
+    hidden(".cd-player-shell__lid--closed", state.lidOpen);
+    hidden('[data-action="close-lid"]', !state.lidOpen);
+    hidden('.cd-library-drawer [data-action="open-lid"]', state.lidOpen);
+    hidden('[data-action="transport-eject"]', !cassette);
+    hidden(".cd-player-shell__cassette-layer", !cassette);
+    hidden("[data-cd-cassette-title]", !cassette);
+    const label = root.querySelector("[data-cd-cassette-title-text]");
+    const title = cassetteLabelText(cassette);
+    const font = cassetteLabelFontValue(cassette);
+    const labelChanged = Boolean(label && (label.dataset.cdOriginalText !== title || label.dataset.font !== font));
+    if (label && (labelChanged || (cassette && titleWasHidden))) {
+      label.dataset.cdOriginalText = label.textContent = title;
+      label.dataset.font = font;
+      if (font) label.parentElement?.style?.setProperty?.("--cd-cassette-label-font", font);
+      else label.parentElement?.style?.removeProperty?.("--cd-cassette-label-font");
+      const baseImg = root.querySelector(".cd-player-shell__cassette-base");
+      if (baseImg) baseImg.alt = title;
+      if (cassette) this.#fitCassetteTitle();
+    }
+    const spin = resolveReelSpin(runtime, state);
+    for (const wheel of root.querySelectorAll(".cd-cassette-wheel")) {
+      wheel.classList.toggle("is-spinning", spin.active);
+      if (spin.active) {
+        wheel.classList.toggle("is-fast", spin.fast);
+        wheel.classList.toggle("is-backward", spin.direction === "backward");
+        wheel.classList.toggle("is-forward", spin.direction === "forward");
+        wheel.style.setProperty("--cd-wheel-duration", `${spin.durationMs}ms`);
+      }
+    }
+    if (spin.fast) {
+      const cmd = runtime?.command;
+      const delayMs = Number(cmd?.transportDelayMs ?? 0) || 0;
+      const nowMs = getSharedNow();
+      const elapsed = Number.isFinite(cmd?.receivedAtPerf)
+        ? performance.now() - cmd.receivedAtPerf
+        : nowMs - Number(cmd?.issuedAt ?? cmd?.dispatchedAt ?? nowMs);
+      const remainingMs = Math.min(5000, Math.max(25, Math.ceil(delayMs + 95 - Math.max(0, elapsed))));
+      if (this.#shuttleTimer !== null) window.clearTimeout(this.#shuttleTimer);
+      this.#shuttleTimer = window.setTimeout(() => {
+        this.#shuttleTimer = null;
+        this.#syncDomFromState();
+      }, remainingMs);
+    } else if (this.#shuttleTimer !== null) {
+      window.clearTimeout(this.#shuttleTimer);
+      this.#shuttleTimer = null;
+    }
+    for (const id of Object.keys(BUTTON_ASSETS)) {
+      this.#setButtonPressedDom(id, this.#isMomentaryPressed(id) || this.#isPersistentButtonPressed(id, state));
+    }
+    const drawer = root.querySelector(".cd-library-drawer");
+    const open = Boolean(widget.browserOpen);
+    if (drawer) {
+      drawer.classList.toggle("is-open", open);
+      drawer.classList.toggle("is-drawer-right", widget.drawerSide === "right");
+      drawer.inert = !open;
+      for (const row of drawer.querySelectorAll("[data-cassette-id]")) {
+        row.classList.toggle("is-selected", row.dataset.cassetteId === cassette?.id);
+      }
+    }
+    const toggle = root.querySelector('[data-action="toggle-widget-library"]');
+    toggle?.classList.toggle("is-active", open);
+    toggle?.setAttribute("aria-expanded", String(open));
+    const debug = Boolean(game.user?.isGM && widget.debugOverlay);
+    const widgetRoot = root.matches?.("[data-cd-widget]") ? root : root.querySelector("[data-cd-widget]");
+    widgetRoot?.classList.toggle("is-debug", debug);
+    root.querySelector('[data-action="toggle-debug-overlay"]')?.classList.toggle("is-active", debug);
+    const ticker = root.querySelector("[data-cd-ticker]");
+    if (ticker) ticker.textContent = track?.title ?? "";
+    const transcript = root.querySelector("[data-cd-transcript]");
+    if (transcript) {
+      const text = cassette && isCassetteVisibleToUser(cassette, game.user) ? track?.transcript?.trim() : "";
+      if (!text || this.#currentSelectedTrack?.id !== track?.id) transcript.hidden = true;
+      transcript.textContent = text || "";
+    }
+    const changed = track?.path !== this.#currentSelectedTrack?.path;
+    this.#currentSelectedTrack = track;
+    if (changed) this.#ensureDurationPreload();
+    this.#ensureStrategyPreload();
+    this.#volumeController.syncFromDeckState(state);
+    this.#updateProgressDom();
+    if (state.status !== "playing") this.#stopProgressTimer();
+    else if (this.#progressTimer === null) this.#startProgressTimer();
   }
 
   #effectiveDeckState(runtime = AudioEngine.getRuntimeState(), baseState = this.#cachedDeckState) {
@@ -589,16 +795,8 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
   }
 
   cacheDeckState(deckState) {
-    const previous = this.#cachedDeckState ?? null;
     this.#cachedDeckState = foundry.utils.mergeObject(this.#cachedDeckState ?? getDeckState(), deckState ?? {}, { inplace: false });
-
-    const pureVolumeChange = isPureVolumeDeckStateChange(previous, deckState);
-    if (pureVolumeChange && !this.#volumeController.dragging && Number.isFinite(Number(deckState?.volume))) {
-      this.#volumeController.syncFromDeckState(deckState);
-      return false;
-    }
-
-    return true;
+    this.#syncDomFromState();
   }
 
   invalidatePreloadWarmKey() {
@@ -616,26 +814,47 @@ export function getWidget() {
 }
 
 export async function openWidget({ force = false, silent = true } = {}) {
+  while (closing) await closing;
   if (!canOpenWidget(game.user)) {
     if (!silent && game.user?.isGM) ui.notifications.warn("Cassette Deck: у этого пользователя нет доступа к виджету.");
     return null;
   }
-  if (!widgetInstance) widgetInstance = new CassetteWidget();
-  await widgetInstance.render({ force: true });
-  if (force) widgetInstance.bringToFront();
-  return widgetInstance;
+  const widget = widgetInstance ??= new CassetteWidget();
+  if (!widget.rendered) {
+    opening ??= widget.render({ force: true })
+      .catch((error) => {
+        if (widgetInstance === widget && !widget.rendered && !closing) widgetInstance = null;
+        throw error;
+      })
+      .finally(() => { opening = null; });
+    await opening;
+  }
+  if (widgetInstance === widget && !closing && !widget.rendered) {
+    widgetInstance = null;
+    return null;
+  }
+  if (widgetInstance !== widget || closing || !widget.rendered) return null;
+  if (force) widget.bringToFront?.();
+  return widget;
 }
 
 export async function closeWidget() {
-  if (!widgetInstance?.rendered) {
-    widgetInstance = null;
-    return;
-  }
-  await widgetInstance.close();
-  widgetInstance = null;
+  if (closing) return closing;
+  if (!widgetInstance) return null;
+  const widget = widgetInstance;
+  widget.markClosing();
+  const pendingOpen = opening;
+  closing = Promise.resolve(pendingOpen)
+    .catch(() => null)
+    .then(() => (widget.rendered ? widget.close() : null))
+    .finally(() => {
+      if (widgetInstance === widget) widgetInstance = null;
+      closing = null;
+    });
+  return closing;
 }
 
 export async function toggleWidget() {
-  if (widgetInstance?.rendered) return closeWidget();
+  if (widgetInstance && !closing) return closeWidget();
   return openWidget({ force: true, silent: false });
 }

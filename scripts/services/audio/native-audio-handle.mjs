@@ -12,6 +12,7 @@ export class NativeAudioHandle {
   #durationHandler;
   #attachmentAttempted = false;
   #effectsGeneration = 0;
+  #outputMuted = true;
 
   get outputState() {
     if (!this.#sourceNode) return "direct";
@@ -47,12 +48,10 @@ export class NativeAudioHandle {
     this.#noiseGain = null;
     this.#noiseSource = null;
     this.#noiseBuffer = null;
-    this.#wowTimer = null;
     this.#toneTimer = null;
     this.#dropoutTimer = null;
     this.#syncNudgeTimer = null;
     this.#basePlaybackRate = 1;
-    this.#wowRateMultiplier = 1;
     this.#syncRateMultiplier = 1;
     this.#random = Math.random;
     this.#graphReady = false;
@@ -73,12 +72,16 @@ export class NativeAudioHandle {
   #noiseGain;
   #noiseSource;
   #noiseBuffer;
-  #wowTimer;
+  #delayNode;
+  #warmthNode;
+  #humGain;
+  #oscillators = [];
+  #noiseSeed;
+  #activeProfile;
   #toneTimer;
   #dropoutTimer;
   #syncNudgeTimer;
   #basePlaybackRate;
-  #wowRateMultiplier;
   #syncRateMultiplier;
   #random;
   #graphReady;
@@ -133,14 +136,13 @@ export class NativeAudioHandle {
       this.#createElement();
     }
     this.audio.pause();
-    this.#stopDynamicEffects({ keepGraph: true });
     this.volume = clampNumber(volume, 0, 1, 0.8);
-    this.#setOutputGain(fadeInMs > 0 ? 0 : this.volume);
+    this.#outputMuted = true;
+    this.#setOutputGain(0);
     this.audio.loop = loop;
     this.#basePlaybackRate = playbackRate;
-    this.#wowRateMultiplier = 1;
+    window.clearTimeout(this.#syncNudgeTimer);
     this.#syncRateMultiplier = 1;
-    this.#random = createSeededRandom(nativeEffects?.seed ?? `${this.path}:${offset}`);
     this.#applyPlaybackRate();
 
     const targetOffset = Math.max(0, Number(offset) || 0);
@@ -173,11 +175,15 @@ export class NativeAudioHandle {
           if (owns() && this.playing && effectsGeneration === this.#effectsGeneration) return this.refreshEffects({ nativeEffects, playbackRate });
         }).catch(error => logger.log("Deferred DSP unavailable.", error));
       }
-      if (effectsGeneration === this.#effectsGeneration) this.#startDynamicEffects(nativeEffects, playbackRate);
+      if (effectsGeneration === this.#effectsGeneration) this.#startDynamicEffects(nativeEffects);
+      this.#outputMuted = false;
       if (fadeInMs > 0) await this.#fadeElementVolume(this.volume, fadeInMs, { isCurrent: owns });
+      else this.#setOutputGain(this.volume);
       return owns() ? { ok: true } : { ok: true, ignored: true };
     } catch (error) {
       if (!owns()) return { ok: true, ignored: true };
+      this.#outputMuted = true;
+      this.#setOutputGain(0);
       this.#stopDynamicEffects({ keepGraph: true });
       throw error;
     }
@@ -186,7 +192,7 @@ export class NativeAudioHandle {
   setVolume(volume = 0.8) {
     this.#cancelFade?.();
     this.volume = clampNumber(volume, 0, 1, 0);
-    this.#setOutputGain(this.volume);
+    if (!this.#outputMuted) this.#setOutputGain(this.volume);
   }
 
   #setOutputGain(value, { rampMs = 0 } = {}) {
@@ -216,12 +222,13 @@ export class NativeAudioHandle {
   async #halt({ fadeOutMs = 0, isCurrent = () => true }, reset) {
     this.#cancelFade?.();
     this.#cancelPendingSeek?.();
+    this.#outputMuted = true;
     const token = ++this.#playToken;
     const owns = () => isCurrent() && !this.#destroyed && token === this.#playToken;
     if (fadeOutMs > 0 && this.playing) await this.#fadeElementVolume(0, fadeOutMs, { isCurrent: owns });
     if (!owns()) return;
     this.audio.pause();
-    this.#stopDynamicEffects({ keepGraph: true, keepNoise: false });
+    this.#stopDynamicEffects({ keepGraph: true });
     this.#setOutputGain(0);
     if (reset) this.#trySetCurrentTime(0);
   }
@@ -249,9 +256,12 @@ export class NativeAudioHandle {
 
     this.volume = normalizedVolume;
     this.audio.pause();
+    (window.clearTimeout ?? clearTimeout)(this.#syncNudgeTimer);
+    this.#syncNudgeTimer = null;
+    this.#syncRateMultiplier = 1;
     this.audio.playbackRate = normalRate;
-    this.#setOutputGain(normalizedVolume);
-    this.#stopDynamicEffects({ keepGraph: true });
+    this.#outputMuted = true;
+    this.#setOutputGain(0);
 
     const previewed = await this.#playAudibleShuttlePreview({
       start,
@@ -267,8 +277,7 @@ export class NativeAudioHandle {
     this.audio.pause();
     this.audio.playbackRate = normalRate;
     this.#trySetCurrentTime(target);
-    this.#setOutputGain(this.volume);
-    this.#stopDynamicEffects({ keepGraph: true });
+    this.#setOutputGain(0);
     return { ok: true, previewed, mode: previewed ? "audible-scan" : "silent-delay", fromOffset: start, toOffset: target };
   }
 
@@ -287,9 +296,11 @@ export class NativeAudioHandle {
   async cue({ offset = 0, volume = this.volume, isCurrent = () => true } = {}) {
     this.#cancelFade?.();
     this.#cancelPendingSeek?.();
+    this.#outputMuted = true;
     const playToken = ++this.#playToken;
     this.volume = Math.min(1, Math.max(0, Number(volume) || 0));
-    this.#setOutputGain(this.volume);
+    this.#stopDynamicEffects({ keepGraph: true });
+    this.#setOutputGain(0);
     await this.#ensureMetadata();
     if (!isCurrent() || this.#destroyed || playToken !== this.#playToken) return { ok: true, ignored: true };
     try {
@@ -327,7 +338,7 @@ export class NativeAudioHandle {
         }
       }).catch(error => logger.log("Deferred DSP unavailable.", error));
     }
-    this.#startDynamicEffects(nativeEffects, playbackRate);
+    this.#startDynamicEffects(nativeEffects);
   }
 
   nudgeSync({ drift = 0, playbackRate = this.#basePlaybackRate, durationMs = 2400 } = {}) {
@@ -349,6 +360,7 @@ export class NativeAudioHandle {
 
   destroy() {
     this.#destroyed = true;
+    this.#outputMuted = true;
     this.#cancelFade?.();
     this.#cancelPendingSeek?.();
     this.#playToken += 1;
@@ -360,6 +372,8 @@ export class NativeAudioHandle {
 
   #emitEnded() {
     if (this.#destroyed || this.audio.loop) return;
+    this.#outputMuted = true;
+    this.#setOutputGain(0);
     this.#stopDynamicEffects({ keepGraph: true });
     this.#onEnded?.({
       path: this.path,
@@ -434,10 +448,13 @@ export class NativeAudioHandle {
 
   #configureNativeEffects(profile = null, playbackRate = 1) {
     this.#effectsGeneration++;
-    const enabled = Boolean(profile?.enabled);
+    const enabled = Boolean(profile?.enabled && profile.preset !== "clean");
+    this.#basePlaybackRate = playbackRate;
+    this.#applyPlaybackRate();
+    if (enabled && this.#activeProfile === JSON.stringify(profile)) return;
+    this.#stopDynamicEffects({ keepGraph: true });
 
     if (!enabled) {
-      this.#stopDynamicEffects({ keepGraph: true });
       if (this.#sourceNode) {
         const context = this.#sourceNode.context;
         const now = context.currentTime;
@@ -476,15 +493,21 @@ export class NativeAudioHandle {
     const noise = clampNumber(profile.noise, 0, 0.32, 0);
     const saturation = clampNumber(profile.saturation, 0, 2, 0);
     const compression = clampNumber(profile.compression, 0, 2, 0);
+    this.#setPreservesPitch(false);
+    const seed = profile.seed ?? this.path;
+    if (this.#noiseSeed !== seed) this.#noiseBuffer = null;
+    this.#noiseSeed = seed;
+    this.#random = createSeededRandom(seed);
 
-    this.#lowpassNode.frequency.setTargetAtTime(lowpass > 0 ? lowpass : 22050, now, 0.08);
-    this.#highpassNode.frequency.setTargetAtTime(highpass > 0 ? highpass : 10, now, 0.08);
-    this.#dropoutGain.gain.setTargetAtTime(1, now, 0.02);
-    this.#noiseGain.gain.setTargetAtTime(noise, now, 0.18);
+    const immediate = this.#outputMuted;
+    setAudioParam(this.#lowpassNode.frequency, lowpass > 0 ? lowpass : 22050, now, 0.08, immediate);
+    setAudioParam(this.#highpassNode.frequency, highpass > 0 ? highpass : 10, now, 0.08, immediate);
+    setAudioParam(this.#dropoutGain.gain, 1, now, 0.02, immediate);
+    setAudioParam(this.#noiseGain.gain, noise, now, 0.18, immediate);
 
     if (this.#saturationNode) this.#saturationNode.curve = saturation > 0 ? createSaturationCurve(saturation) : null;
-    configureCompressor(this.#compressorNode, compression);
-    configureNoiseTone(this.#noiseHighpassNode, this.#noiseLowpassNode, { highpass, lowpass }, now);
+    configureCompressor(this.#compressorNode, compression, { immediate });
+    configureNoiseTone(this.#noiseHighpassNode, this.#noiseLowpassNode, { highpass, lowpass }, now, { immediate });
 
     this.#basePlaybackRate = playbackRate;
     this.#applyPlaybackRate();
@@ -500,6 +523,7 @@ export class NativeAudioHandle {
       lowpass: lowpass || null,
       highpass: highpass || null,
       noise,
+      hum: clampNumber(profile.hum, 0, 0.012, 0),
       saturation,
       compression,
       wowFlutter: clampNumber(profile.wowFlutter, 0, 1, 0),
@@ -533,6 +557,16 @@ export class NativeAudioHandle {
       const noiseHighpass = context.createBiquadFilter();
       const noiseLowpass = context.createBiquadFilter();
       const noiseGain = context.createGain();
+      const delay = context.createDelay(0.05);
+      delay.delayTime.value = 0.020;
+      const warmth = context.createBiquadFilter();
+      warmth.type = "peaking";
+      warmth.frequency.value = 160;
+      warmth.Q.value = 0.75;
+      warmth.gain.value = 1.4;
+      const humGain = context.createGain();
+      humGain.gain.value = 0;
+      humGain.connect(this.#masterGain);
 
       highpass.type = "highpass";
       lowpass.type = "lowpass";
@@ -543,10 +577,14 @@ export class NativeAudioHandle {
       saturation.oversample = "2x";
       configureCompressor(compressor, 0);
 
-      this.#sourceNode.connect(highpass).connect(lowpass).connect(saturation).connect(dropoutGain).connect(compressor).connect(this.#wetGain);
+      this.#sourceNode.connect(delay).connect(highpass).connect(warmth).connect(lowpass)
+        .connect(saturation).connect(dropoutGain).connect(compressor).connect(this.#wetGain);
       noiseHighpass.connect(noiseLowpass).connect(noiseGain).connect(dropoutGain);
 
       this.#highpassNode = highpass;
+      this.#delayNode = delay;
+      this.#warmthNode = warmth;
+      this.#humGain = humGain;
       this.#lowpassNode = lowpass;
       this.#dropoutGain = dropoutGain;
       this.#saturationNode = saturation;
@@ -565,7 +603,7 @@ export class NativeAudioHandle {
   #ensureNoiseSource(context) {
     if (this.#noiseSource) return;
 
-    this.#noiseBuffer ??= createNoiseBuffer(context, this.#random);
+    this.#noiseBuffer ??= createNoiseBuffer(context, createSeededRandom(`noise:${this.#noiseSeed}`));
     if (!this.#noiseBuffer) return;
 
     try {
@@ -580,9 +618,33 @@ export class NativeAudioHandle {
     }
   }
 
-  #startDynamicEffects(profile = null, playbackRate = this.#basePlaybackRate) {
-    this.#stopDynamicEffects({ keepGraph: true, keepNoise: true });
+  #setPreservesPitch(value) {
+    for (const key of ["preservesPitch", "mozPreservesPitch", "webkitPreservesPitch"]) {
+      if (key !== "preservesPitch" && !(key in this.audio)) continue;
+      try { this.audio[key] = value; } catch {}
+    }
+  }
+
+  #addOscillator(frequency, amplitude, destination) {
+    const context = this.#sourceNode.context;
+    const oscillator = context.createOscillator();
+    const depth = context.createGain();
+    oscillator.frequency.value = frequency;
+    depth.gain.value = amplitude;
+    oscillator.connect(depth).connect(destination);
+    oscillator.start();
+    this.#oscillators.push({ oscillator, depth });
+  }
+
+  #startDynamicEffects(profile) {
     if (!profile?.enabled || !this.effectsState.enabled) return;
+    if (this.#activeProfile) {
+      if (this.effectsState.noise > 0 && !this.#noiseSource && this.#sourceNode) {
+        this.#ensureNoiseSource(this.#sourceNode.context);
+      }
+      return;
+    }
+    this.#activeProfile = JSON.stringify(profile);
     if (this.effectsState.noise > 0) this.#ensureNoiseSource(this.#sourceNode.context);
 
     const wow = clampNumber(profile.wowFlutter, 0, 1, 0);
@@ -590,19 +652,26 @@ export class NativeAudioHandle {
     const dropout = clampNumber(profile.dropout, 0, 1, 0);
 
     if (wow > 0) {
-      this.#wowTimer = setInterval(() => {
-        if (!this.playing) return;
-        const swing = (this.#random() * 2 - 1) * wow * 0.095;
-        this.#wowRateMultiplier = 1 + swing;
-        this.#applyPlaybackRate();
-      }, 280 + Math.round(this.#random() * 160));
+      let remaining = 0.015;
+      for (const [frequency, deviation] of [[0.55, 0.003 + wow * 0.022], [6.8, 0.0012 + wow * 0.0048]]) {
+        const depth = Math.min(remaining, deviation / (2 * Math.PI * frequency));
+        this.#addOscillator(frequency, depth, this.#delayNode.delayTime);
+        remaining -= depth;
+      }
+    }
+    if (this.effectsState.hum > 0) {
+      this.#addOscillator(50, 1, this.#humGain);
+      this.#addOscillator(100, 0.28, this.#humGain);
+      setAudioParam(this.#humGain.gain, this.effectsState.hum, this.#sourceNode.context.currentTime, 0.04, this.#outputMuted);
     }
 
+    let recoveringUntil = 0;
     if (toneWobble > 0 && this.#lowpassNode) {
-      this.#toneTimer = setInterval(() => {
+      this.#toneTimer = (window.setInterval ?? setInterval)(() => {
         if (!this.playing || !this.#lowpassNode) return;
         const context = this.#lowpassNode.context;
         const now = context.currentTime;
+        if (now < recoveringUntil) return;
         const base = Number(profile.lowpass ?? 5000) || 5000;
         const swing = (this.#random() * 2 - 1) * toneWobble * 0.55;
         const target = Math.max(140, base * (1 + swing));
@@ -614,7 +683,7 @@ export class NativeAudioHandle {
       const dropoutDepth = clampNumber(profile.dropoutDepth, 0, 0.995, 0.35);
       const dropoutHoldMs = clampNumber(profile.dropoutHoldMs, 0, 900, 80);
 
-      this.#dropoutTimer = setInterval(() => {
+      this.#dropoutTimer = (window.setInterval ?? setInterval)(() => {
         if (!this.playing || !this.#dropoutGain) return;
         if (this.#random() > dropout) return;
 
@@ -624,6 +693,24 @@ export class NativeAudioHandle {
         const hold = (dropoutHoldMs * (0.45 + this.#random() * 0.95)) / 1000;
         const attack = Math.max(0.004, Math.min(0.035, hold * 0.16));
         const release = Math.max(0.018, Math.min(0.22, hold * 0.42));
+        if (now < recoveringUntil) return;
+        recoveringUntil = now + attack + hold + release;
+        if (this.#lowpassNode) {
+          const cutoff = this.#lowpassNode.frequency;
+          const targetBase = Number(profile.lowpass ?? 0) > 0 ? Number(profile.lowpass) : 22050;
+          if (targetBase > 140) {
+            const currentFreq = Number(cutoff.value);
+            const startFreq = Number.isFinite(currentFreq) && currentFreq > 0 ? currentFreq : targetBase;
+            const dip = Math.max(140, targetBase * (0.25 + 0.75 * targetGain));
+            if (dip < startFreq) {
+              cutoff.cancelScheduledValues(now);
+              cutoff.setValueAtTime(startFreq, now);
+              cutoff.linearRampToValueAtTime(dip, now + attack);
+              cutoff.setValueAtTime(dip, now + attack + hold);
+              cutoff.linearRampToValueAtTime(targetBase, recoveringUntil);
+            }
+          }
+        }
 
         this.#dropoutGain.gain.cancelScheduledValues(now);
         this.#dropoutGain.gain.setValueAtTime(this.#dropoutGain.gain.value || 1, now);
@@ -634,20 +721,38 @@ export class NativeAudioHandle {
     }
   }
 
-  #stopDynamicEffects({ keepGraph = true, keepNoise = false } = {}) {
-    if (this.#wowTimer) window.clearInterval(this.#wowTimer);
+  #stopDynamicEffects({ keepGraph = true } = {}) {
+    this.#activeProfile = null;
+    this.#setPreservesPitch(true);
+    for (const { oscillator, depth } of this.#oscillators) {
+      try { oscillator.stop(); } catch (_error) {}
+      try { oscillator.disconnect(); } catch (_error) {}
+      try { depth.disconnect(); } catch (_error) {}
+    }
+    this.#oscillators.length = 0;
+    const now = this.#sourceNode?.context.currentTime ?? 0;
+    const resetPairs = [
+      [this.#dropoutGain?.gain, 1],
+      [this.#delayNode?.delayTime, 0.020],
+      [this.#humGain?.gain, 0],
+      [this.#noiseGain?.gain, 0],
+      [this.#lowpassNode?.frequency, this.#lowpassNode?.frequency?.value],
+      [this.#highpassNode?.frequency, this.#highpassNode?.frequency?.value]
+    ];
+    for (const [param, value] of resetPairs) {
+      param?.cancelScheduledValues?.(now);
+      if (Number.isFinite(Number(value))) param?.setValueAtTime?.(value, now);
+    }
     if (this.#toneTimer) window.clearInterval(this.#toneTimer);
     if (this.#dropoutTimer) window.clearInterval(this.#dropoutTimer);
     if (this.#syncNudgeTimer) window.clearTimeout(this.#syncNudgeTimer);
-    this.#wowTimer = null;
     this.#toneTimer = null;
     this.#dropoutTimer = null;
     this.#syncNudgeTimer = null;
-    this.#wowRateMultiplier = 1;
     this.#syncRateMultiplier = 1;
     this.#applyPlaybackRate();
 
-    if (!keepNoise && this.#noiseSource) {
+    if (this.#noiseSource) {
       try {
         this.#noiseSource.stop();
       } catch (_error) {
@@ -658,7 +763,9 @@ export class NativeAudioHandle {
     }
 
     if (!keepGraph) {
-      for (const node of [this.#sourceNode, this.#dryGain, this.#wetGain, this.#highpassNode, this.#lowpassNode, this.#dropoutGain, this.#saturationNode, this.#compressorNode, this.#masterGain, this.#noiseHighpassNode, this.#noiseLowpassNode, this.#noiseGain]) {
+      for (const node of [this.#sourceNode, this.#dryGain, this.#wetGain, this.#highpassNode, this.#lowpassNode,
+        this.#delayNode, this.#warmthNode, this.#humGain, this.#dropoutGain, this.#saturationNode, this.#compressorNode,
+        this.#masterGain, this.#noiseHighpassNode, this.#noiseLowpassNode, this.#noiseGain]) {
         try {
           node?.disconnect?.();
         } catch (_error) {
@@ -666,6 +773,7 @@ export class NativeAudioHandle {
         }
       }
       this.#dryGain = this.#wetGain = null;
+      this.#delayNode = this.#warmthNode = this.#humGain = null;
       this.#sourceNode = null;
       this.#highpassNode = null;
       this.#lowpassNode = null;
@@ -683,9 +791,8 @@ export class NativeAudioHandle {
 
   #applyPlaybackRate() {
     const base = Math.max(0.1, Number(this.#basePlaybackRate ?? 1) || 1);
-    const wow = Number.isFinite(this.#wowRateMultiplier) ? this.#wowRateMultiplier : 1;
     const sync = Number.isFinite(this.#syncRateMultiplier) ? this.#syncRateMultiplier : 1;
-    this.audio.playbackRate = Math.max(0.25, Math.min(4, base * wow * sync));
+    this.audio.playbackRate = Math.max(0.25, Math.min(4, base * sync));
   }
 
   #fadeElementVolume(target, durationMs, { isCurrent }) {
@@ -707,7 +814,7 @@ export class NativeAudioHandle {
       const finish = (snap = true) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        (window.clearTimeout ?? clearTimeout)(timer);
         doc?.removeEventListener("visibilitychange", onVisibility);
         if (this.#cancelFade === cancel) this.#cancelFade = null;
         if (snap && isCurrent()) this.#setOutputGain(target);
@@ -720,11 +827,11 @@ export class NativeAudioHandle {
         const fraction = (performance.now() - at) / ms;
         if (!isCurrent() || fraction >= 1 || doc?.visibilityState === "hidden") return finish();
         this.#setOutputGain(start + (target - start) * easeInOut(fraction));
-        timer = setTimeout(step, 20);
+        timer = (window.setTimeout ?? setTimeout)(step, 20);
       };
       this.#cancelFade = cancel;
       doc?.addEventListener("visibilitychange", onVisibility);
-      timer = setTimeout(attached ? () => finish(true) : step, attached ? ms : 20);
+      timer = (window.setTimeout ?? setTimeout)(attached ? () => finish(true) : step, attached ? ms : 20);
     });
   }
 }
@@ -753,7 +860,17 @@ function createSaturationCurve(amount = 0) {
   return curve;
 }
 
-function configureCompressor(node, amount = 0) {
+function setAudioParam(param, value, now, timeConstant, immediate = false) {
+  if (!param) return;
+  if (immediate) {
+    param.cancelScheduledValues?.(now);
+    param.setValueAtTime?.(value, now);
+  } else {
+    param.setTargetAtTime?.(value, now, timeConstant);
+  }
+}
+
+function configureCompressor(node, amount = 0, { immediate = false } = {}) {
   if (!node) return;
   const value = Math.max(0, Math.min(2, Number(amount) || 0));
   const now = node.context?.currentTime ?? 0;
@@ -764,29 +881,43 @@ function configureCompressor(node, amount = 0) {
     node.ratio?.setValueAtTime?.(1, now);
     return;
   }
-  node.threshold?.setTargetAtTime?.(-18 - value * 16, now, 0.05);
-  node.knee?.setTargetAtTime?.(18 - Math.min(value, 1.6) * 7, now, 0.05);
-  node.ratio?.setTargetAtTime?.(2 + value * 7, now, 0.05);
-  node.attack?.setTargetAtTime?.(0.004 + value * 0.014, now, 0.05);
-  node.release?.setTargetAtTime?.(0.14 + value * 0.21, now, 0.05);
+  setAudioParam(node.threshold, -18 - value * 16, now, 0.05, immediate);
+  setAudioParam(node.knee, 18 - Math.min(value, 1.6) * 7, now, 0.05, immediate);
+  setAudioParam(node.ratio, 2 + value * 7, now, 0.05, immediate);
+  setAudioParam(node.attack, 0.004 + value * 0.014, now, 0.05, immediate);
+  setAudioParam(node.release, 0.14 + value * 0.21, now, 0.05, immediate);
 }
 
-function configureNoiseTone(highpassNode, lowpassNode, { highpass = 100, lowpass = 5000 } = {}, now = 0) {
+function configureNoiseTone(highpassNode, lowpassNode, { highpass = 100, lowpass = 5000 } = {}, now = 0, { immediate = false } = {}) {
   const hp = Math.max(80, Number(highpass || 100) * 1.2);
   const lp = Math.max(260, Math.min(7200, Number(lowpass || 5000) * 0.82));
-  highpassNode?.frequency?.setTargetAtTime?.(hp, now, 0.1);
-  lowpassNode?.frequency?.setTargetAtTime?.(lp, now, 0.1);
+  setAudioParam(highpassNode?.frequency, hp, now, 0.1, immediate);
+  setAudioParam(lowpassNode?.frequency, lp, now, 0.1, immediate);
 }
 
 function createNoiseBuffer(context, random = Math.random) {
   try {
     const sampleRate = context.sampleRate || 44100;
-    const length = sampleRate * 2;
+    const length = Math.max(128, Math.round(sampleRate * 4));
     const buffer = context.createBuffer(1, length, sampleRate);
     const data = buffer.getChannelData(0);
-    for (let index = 0; index < length; index += 1) {
+    let slow = 0, mid = 0, fast = 0, brown = 0, crackle = 0;
+    const overlap = 64;
+    for (let index = 0; index < length + overlap; index += 1) {
       const white = random() * 2 - 1;
-      data[index] = white * 0.09;
+      slow = 0.997 * slow + 0.08 * white;
+      mid = 0.96 * mid + 0.28 * white;
+      fast = 0.65 * fast + 0.76 * white;
+      brown = 0.999 * brown + 0.045 * white;
+      crackle = random() < 3 / sampleRate ? white * 0.42 : crackle * 0.72;
+      const sample = (slow + mid + fast + white) * 0.027 + brown * 0.035 + crackle;
+      const clamped = Math.max(-1, Math.min(1, sample));
+      if (index < length) data[index] = clamped;
+      else {
+        const start = index - length;
+        const mix = start / (overlap - 1);
+        data[start] = Math.max(-1, Math.min(1, clamped * (1 - mix) + data[start] * mix));
+      }
     }
     return buffer;
   } catch (error) {
