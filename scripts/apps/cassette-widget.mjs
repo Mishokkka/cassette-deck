@@ -52,6 +52,8 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
   #resizeTimer = null;
   #shuttleTimer = null;
   #pendingClamp = false;
+  #renderDepth = 0;
+  #canStartInteraction = () => !this.#closing && this.#renderDepth === 0;
   #interacting() {
     return this.#dragController.active || this.#resizeController.active || this.#calibrationController.active || this.#volumeController.active;
   }
@@ -90,6 +92,7 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     if (!this.#closing && this.rendered) this.#fitCassetteTitle();
   };
   #resizeController = new WidgetResizeController({
+    canStart: this.#canStartInteraction,
     onInteractionEnd: this.#interactionEnded,
     getElement: () => this.element,
     isRendered: () => this.rendered,
@@ -99,6 +102,7 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     savePosition: (position) => updateWidgetState({ lastKnownPosition: position })
   });
   #dragController = new WidgetDragController({
+    canStart: this.#canStartInteraction,
     onInteractionEnd: this.#interactionEnded,
     getElement: () => this.element,
     isRendered: () => this.rendered,
@@ -107,6 +111,7 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     setAppPosition: (position) => this.#setApplicationPosition(position)
   });
   #calibrationController = new WidgetCalibrationController({
+    canStart: this.#canStartInteraction,
     onInteractionEnd: this.#interactionEnded,
     getElement: () => this.element,
     canEdit: () => game.user?.isGM && getWidgetState().calibrationMode,
@@ -114,6 +119,7 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     saveArea: (id, area) => this.#saveLayoutArea(id, area)
   });
   #volumeController = new WidgetVolumeController({
+    canStart: this.#canStartInteraction,
     onInteractionEnd: this.#interactionEnded,
     getElement: () => this.element,
     getDeckState: () => getDeckState(),
@@ -163,7 +169,17 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     // passes and was the source of the repeated snap-back. Keep AppV2 at
     // width:auto and let the persisted CSS width remain authoritative.
     if (this.rendered) this.#resizeController.applySavedSize();
-    return super.render(options);
+    this.#renderDepth += 1;
+    let rendered;
+    try {
+      rendered = super.render(options);
+    } catch (error) {
+      this.#renderDepth = Math.max(0, this.#renderDepth - 1);
+      throw error;
+    }
+    return Promise.resolve(rendered).finally(() => {
+      this.#renderDepth = Math.max(0, this.#renderDepth - 1);
+    });
   }
 
   _updatePosition(position) {
@@ -612,10 +628,12 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     const spin = resolveReelSpin(runtime, state);
     for (const wheel of root.querySelectorAll(".cd-cassette-wheel")) {
       wheel.classList.toggle("is-spinning", spin.active);
-      wheel.classList.toggle("is-fast", spin.fast);
-      wheel.classList.toggle("is-backward", spin.direction === "backward");
-      wheel.classList.toggle("is-forward", spin.direction === "forward");
-      wheel.style.setProperty("--cd-wheel-duration", `${spin.durationMs}ms`);
+      if (spin.active) {
+        wheel.classList.toggle("is-fast", spin.fast);
+        wheel.classList.toggle("is-backward", spin.direction === "backward");
+        wheel.classList.toggle("is-forward", spin.direction === "forward");
+        wheel.style.setProperty("--cd-wheel-duration", `${spin.durationMs}ms`);
+      }
     }
     if (spin.fast) {
       const cmd = runtime?.command;

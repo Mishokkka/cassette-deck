@@ -17,6 +17,7 @@ export class WidgetDragController {
   #getSavedPosition;
   #savePosition;
   #setAppPosition;
+  #canStart;
   #dragState = null;
   #volatilePosition = null;
   #moveRaf = null;
@@ -29,13 +30,14 @@ export class WidgetDragController {
 
   get active() { return Boolean(this.#dragState || this.#ending); }
 
-  constructor({ getElement, onInteractionEnd, isRendered, getSavedPosition, savePosition, setAppPosition } = {}) {
+  constructor({ getElement, onInteractionEnd, isRendered, getSavedPosition, savePosition, setAppPosition, canStart } = {}) {
     this.#getElement = getElement;
     this.#onInteractionEnd = onInteractionEnd;
     this.#isRendered = isRendered;
     this.#getSavedPosition = getSavedPosition;
     this.#savePosition = savePosition;
     this.#setAppPosition = setAppPosition;
+    this.#canStart = canStart;
   }
 
   rememberCurrentPosition() {
@@ -94,7 +96,7 @@ export class WidgetDragController {
   }
 
   #onDragStart = (event) => {
-    if (this.active || event.button !== 0) return;
+    if (this.active || event.button !== 0 || this.#canStart?.() === false) return;
     if (event.target?.closest?.("button, a, input, select, textarea, [role=slider], [data-no-drag], [data-cd-transcript]")) return;
     const app = this.#getElement?.();
     if (!app) return;

@@ -16,6 +16,7 @@ export class WidgetResizeController {
   #saveSize;
   #setAppPosition;
   #savePosition;
+  #canStart;
   #volatileSize = null;
   #resizeState = null;
   #moveRaf = null;
@@ -28,7 +29,7 @@ export class WidgetResizeController {
 
   get active() { return Boolean(this.#resizeState || this.#ending); }
 
-  constructor({ getElement, onInteractionEnd, isRendered, getSavedSize, saveSize, setAppPosition, savePosition } = {}) {
+  constructor({ getElement, onInteractionEnd, isRendered, getSavedSize, saveSize, setAppPosition, savePosition, canStart } = {}) {
     this.#getElement = getElement;
     this.#onInteractionEnd = onInteractionEnd;
     this.#isRendered = isRendered;
@@ -36,6 +37,7 @@ export class WidgetResizeController {
     this.#saveSize = saveSize;
     this.#setAppPosition = setAppPosition;
     this.#savePosition = savePosition;
+    this.#canStart = canStart;
   }
 
   getPreferredSize() {
@@ -84,7 +86,7 @@ export class WidgetResizeController {
   }
 
   #onResizeStart = (event) => {
-    if (this.active || event.button !== 0) return;
+    if (this.active || event.button !== 0 || this.#canStart?.() === false) return;
     const app = this.#getElement?.();
     if (!app) return;
     const rect = app.getBoundingClientRect();

@@ -499,6 +499,7 @@ const { WidgetCalibrationController } = await import("../scripts/apps/widget/wid
 const { WidgetVolumeController } = await import("../scripts/apps/widget/widget-volume-controller.mjs");
 const { WidgetActionController } = await import("../scripts/apps/widget/widget-action-controller.mjs");
 const { volumeGainToPercent, volumePercentToGain } = await import("../scripts/apps/widget/widget-volume.mjs");
+const { resolveReelSpin } = await import("../scripts/apps/widget/widget-context.mjs");
 const {
   CassetteWidget,
   openWidget,
@@ -1194,4 +1195,437 @@ test("§3.1 PR#6 regression: dropout skips cutoff boost below 140Hz and restores
   assert.equal(ramps.at(-1).v, 950);
 
   handle.destroy();
+});
+
+// ---------------- PR #6 SECOND CODERABBIT REVIEW REGRESSIONS ----------------
+
+test("PR#6 r2 regression: reel spin keeps 1650ms default and preserves duration/direction across pause", async () => {
+  assert.equal(resolveReelSpin(null, { status: "paused" }).durationMs, 1650);
+  assert.equal(resolveReelSpin(null, { status: "stopped" }).durationMs, 1650);
+
+  const dom = buildWidgetDomTree();
+  renderBehavior = async (app) => {
+    app.element = dom.appRoot;
+    app.rendered = true;
+    await app._onRender({}, {});
+    return app;
+  };
+  const widget = await openWidget({ force: true, silent: true });
+
+  const origGetRuntime = AudioEngine.getRuntimeState.bind(AudioEngine);
+  let fakeRuntime = { command: null, playing: false };
+  AudioEngine.getRuntimeState = () => fakeRuntime;
+  try {
+    // Playing -> paused keeps 1650ms
+    settingsStore.deckState = { ...settingsStore.deckState, seq: 10, status: "playing", lidOpen: false };
+    widget.cacheDeckState(settingsStore.deckState);
+    assert.equal(dom.wheelL.classList.contains("is-spinning"), true);
+    assert.equal(dom.wheelL.style.getPropertyValue("--cd-wheel-duration"), "1650ms");
+    assert.equal(dom.wheelL.classList.contains("is-forward"), true);
+
+    settingsStore.deckState = { ...settingsStore.deckState, seq: 11, status: "paused", lidOpen: false };
+    widget.cacheDeckState(settingsStore.deckState);
+    assert.equal(dom.wheelL.classList.contains("is-spinning"), false);
+    assert.equal(dom.wheelL.style.getPropertyValue("--cd-wheel-duration"), "1650ms");
+
+    // seekBackward shuttle -> paused preserves is-fast, is-backward, 260ms
+    const nowPerf = performance.now();
+    fakeRuntime = {
+      playing: false,
+      command: {
+        action: "seek",
+        clickAction: "seekBackward",
+        status: "paused",
+        receivedAtPerf: nowPerf,
+        transportDelayMs: 500,
+        anchorAt: Date.now() + 500
+      }
+    };
+    settingsStore.deckState = { ...settingsStore.deckState, seq: 12, status: "paused", lidOpen: false };
+    widget.cacheDeckState(settingsStore.deckState);
+    assert.equal(dom.wheelL.classList.contains("is-spinning"), true);
+    assert.equal(dom.wheelL.classList.contains("is-fast"), true);
+    assert.equal(dom.wheelL.classList.contains("is-backward"), true);
+    assert.equal(dom.wheelL.style.getPropertyValue("--cd-wheel-duration"), "260ms");
+
+    fakeRuntime = { command: null, playing: false };
+    widget.cacheDeckState(settingsStore.deckState);
+    assert.equal(dom.wheelL.classList.contains("is-spinning"), false);
+    assert.equal(dom.wheelL.classList.contains("is-fast"), true);
+    assert.equal(dom.wheelL.classList.contains("is-backward"), true);
+    assert.equal(dom.wheelL.style.getPropertyValue("--cd-wheel-duration"), "260ms");
+
+    // Resuming playback restores 1650ms and forward normal speed
+    settingsStore.deckState = { ...settingsStore.deckState, seq: 13, status: "playing", lidOpen: false };
+    widget.cacheDeckState(settingsStore.deckState);
+    assert.equal(dom.wheelL.classList.contains("is-spinning"), true);
+    assert.equal(dom.wheelL.classList.contains("is-fast"), false);
+    assert.equal(dom.wheelL.classList.contains("is-backward"), false);
+    assert.equal(dom.wheelL.classList.contains("is-forward"), true);
+    assert.equal(dom.wheelL.style.getPropertyValue("--cd-wheel-duration"), "1650ms");
+  } finally {
+    AudioEngine.getRuntimeState = origGetRuntime;
+  }
+});
+
+test("PR#6 r2 regression: setVolume during shuttle/pause/cue keeps masterGain muted on ruined tape until play", async () => {
+  const ctx = getSharedAudioContext();
+  const handle = new NativeAudioHandle("audio/ruined-mute.mp3");
+  const ruined = EffectsService.getPlaybackOptions({ preset: "ruined", intensity: 1 });
+  await handle.play({ volume: 0.8, playbackRate: ruined.playbackRate, nativeEffects: ruined.nativeEffects });
+
+  const masterGain = ctx.gains[0];
+  assert.equal(masterGain.gain.value, 0.8);
+
+  let midScanVolumeChangedGain = null;
+  nextAudioPlay = (el) => {
+    if (el !== handle.audio) {
+      handle.setVolume(0.45);
+      midScanVolumeChangedGain = masterGain.gain.value;
+    }
+    return Promise.resolve();
+  };
+  const shuttleRes = await handle.shuttlePreview({
+    fromOffset: 5,
+    toOffset: 20,
+    durationMs: 80,
+    volume: 0.8,
+    playbackRate: ruined.playbackRate
+  });
+  assert.equal(shuttleRes.previewed, true);
+  assert.equal(handle.volume, 0.45);
+  assert.equal(midScanVolumeChangedGain, 0);
+  assert.equal(masterGain.gain.value, 0);
+
+  // Immediately post-scan setVolume keeps output muted
+  handle.setVolume(0.6);
+  assert.equal(handle.volume, 0.6);
+  assert.equal(masterGain.gain.value, 0);
+
+  // Subsequent play unmutes to target volume
+  nextAudioPlay = null;
+  await handle.play({ offset: 20, volume: 0.6, playbackRate: ruined.playbackRate, nativeEffects: ruined.nativeEffects });
+  assert.equal(masterGain.gain.value, 0.6);
+
+  // Pause & cue keep output muted on setVolume
+  await handle.pause();
+  handle.setVolume(0.35);
+  assert.equal(handle.volume, 0.35);
+  assert.equal(masterGain.gain.value, 0);
+
+  await handle.play({ offset: 20, volume: 0.35, playbackRate: ruined.playbackRate, nativeEffects: ruined.nativeEffects });
+  assert.equal(masterGain.gain.value, 0.35);
+  await handle.cue({ offset: 12, volume: 0.35 });
+  handle.setVolume(0.75);
+  assert.equal(handle.volume, 0.75);
+  assert.equal(masterGain.gain.value, 0);
+
+  handle.destroy();
+});
+
+test("PR#6 r2 regression: wet-graph preserves filter frequencies on pause and snaps targets while muted", async () => {
+  const ctx = getSharedAudioContext();
+  const handle = new NativeAudioHandle("audio/unreadable-snap.mp3");
+  const unreadable = EffectsService.getPlaybackOptions({ preset: "unreadable", intensity: 1 });
+  const targetLp = unreadable.nativeEffects.lowpass;
+  const targetHp = unreadable.nativeEffects.highpass;
+  await handle.play({ volume: 0.8, playbackRate: unreadable.playbackRate, fadeInMs: 0, nativeEffects: unreadable.nativeEffects });
+
+  const lowpassNode = ctx.filters.find(f => f.type === "lowpass" && f.frequency.calls.some(c => c.v === targetLp));
+  const highpassNode = ctx.filters.find(f => f.type === "highpass" && f.frequency.calls.some(c => c.v === targetHp));
+  assert.ok(lowpassNode && highpassNode);
+  // First play snaps immediately while muted
+  assert.ok(lowpassNode.frequency.calls.some(c => c.op === "set" && c.v === targetLp));
+  assert.ok(highpassNode.frequency.calls.some(c => c.op === "set" && c.v === targetHp));
+
+  // Simulate pause mid-dropout: must preserve current frequencies, NOT slam to 22050/10
+  lowpassNode.frequency.value = 300;
+  highpassNode.frequency.value = 260;
+  lowpassNode.frequency.calls.length = 0;
+  highpassNode.frequency.calls.length = 0;
+  await handle.pause();
+  assert.equal(lowpassNode.frequency.value, 300);
+  assert.equal(highpassNode.frequency.value, 260);
+  assert.equal(lowpassNode.frequency.calls.some(c => c.v === 22050), false);
+  assert.equal(highpassNode.frequency.calls.some(c => c.v === 10), false);
+
+  // Resume with fadeInMs: 0 snaps immediately to profile target while muted (no setTargetAtTime)
+  lowpassNode.frequency.calls.length = 0;
+  highpassNode.frequency.calls.length = 0;
+  await handle.play({ volume: 0.8, playbackRate: unreadable.playbackRate, fadeInMs: 0, nativeEffects: unreadable.nativeEffects });
+  assert.ok(lowpassNode.frequency.calls.some(c => c.op === "set" && c.v === targetLp));
+  assert.equal(lowpassNode.frequency.calls.some(c => c.op === "target"), false);
+  assert.ok(highpassNode.frequency.calls.some(c => c.op === "set" && c.v === targetHp));
+  assert.equal(highpassNode.frequency.calls.some(c => c.op === "target"), false);
+
+  // Live refreshEffects while playing (unmuted) still ramps via setTargetAtTime
+  const oldTape = EffectsService.getPlaybackOptions({ preset: "old-tape", intensity: 1 });
+  lowpassNode.frequency.calls.length = 0;
+  await handle.refreshEffects({ playbackRate: oldTape.playbackRate, nativeEffects: oldTape.nativeEffects });
+  assert.ok(lowpassNode.frequency.calls.some(c => c.op === "target" && c.v === oldTape.nativeEffects.lowpass));
+
+  // Dry bypass explicitly resets filters to neutral 22050/10
+  await handle.refreshEffects({ playbackRate: 1, nativeEffects: null });
+  assert.equal(lowpassNode.frequency.value, 22050);
+  assert.equal(highpassNode.frequency.value, 10);
+
+  // Resuming wet from dry bypass snaps immediately back to unreadable target while muted
+  await handle.pause();
+  lowpassNode.frequency.calls.length = 0;
+  highpassNode.frequency.calls.length = 0;
+  await handle.play({ volume: 0.8, playbackRate: unreadable.playbackRate, fadeInMs: 0, nativeEffects: unreadable.nativeEffects });
+  assert.equal(lowpassNode.frequency.value, targetLp);
+  assert.ok(lowpassNode.frequency.calls.some(c => c.op === "set" && c.v === targetLp));
+  assert.equal(lowpassNode.frequency.calls.some(c => c.op === "target"), false);
+  assert.ok(highpassNode.frequency.calls.some(c => c.op === "set" && c.v === targetHp));
+
+  handle.destroy();
+});
+
+test("PR#6 r2 regression: dropout skips filter automation when dip >= startFreq and retries failed noise source", async () => {
+  const ctx = getSharedAudioContext();
+  const handle = new NativeAudioHandle("audio/dropout-wobble.mp3");
+  const profile = {
+    enabled: true,
+    preset: "old-tape",
+    lowpass: 1000,
+    highpass: 80,
+    noise: 0.1,
+    saturation: 0,
+    compression: 0,
+    wowFlutter: 0.5,
+    toneWobble: 1,
+    dropout: 1,
+    dropoutDepth: 0.01,
+    dropoutHoldMs: 0
+  };
+
+  // Fail createBufferSource once on first play
+  const origCreateBufferSource = ctx.createBufferSource.bind(ctx);
+  let failOnce = true;
+  ctx.createBufferSource = () => {
+    if (failOnce) {
+      failOnce = false;
+      throw new Error("transient buffer source failure");
+    }
+    return origCreateBufferSource();
+  };
+
+  try {
+    await handle.play({ playbackRate: 1, nativeEffects: profile });
+    assert.equal(ctx.bufferSources.length, 0);
+    const oscCountAfterFirstPlay = ctx.oscillators.length;
+    assert.ok(oscCountAfterFirstPlay >= 2);
+
+    // Dropout when wobble lowered cutoff to 947 Hz (dip ~994 Hz >= 947 Hz) must NOT open filter upward
+    const lowpassNode = ctx.filters.find(f => f.type === "lowpass" && f.frequency.calls.some(c => c.v === 1000));
+    const dropoutGain = ctx.gains.find(g => g.gain.calls.some(c => c.v === 1) && g !== ctx.gains[0] && g !== ctx.gains[1] && g !== ctx.gains[2]);
+    assert.ok(lowpassNode && dropoutGain);
+    lowpassNode.frequency.value = 947;
+    lowpassNode.frequency.calls.length = 0;
+    dropoutGain.gain.calls.length = 0;
+    for (const timer of [...intervals]) {
+      if (timer.delay === 180) timer.cb();
+    }
+    assert.equal(lowpassNode.frequency.calls.length, 0);
+    assert.equal(lowpassNode.frequency.value, 947);
+    assert.ok(dropoutGain.gain.calls.some(c => c.op === "ramp" && c.v < 1));
+
+    // Retry noise creation on matching-profile refreshEffects without recreating running LFO oscillators
+    await handle.refreshEffects({ playbackRate: 1, nativeEffects: profile });
+    assert.equal(ctx.bufferSources.length, 1);
+    assert.equal(ctx.oscillators.length, oscCountAfterFirstPlay);
+  } finally {
+    ctx.createBufferSource = origCreateBufferSource;
+  }
+
+  handle.destroy();
+});
+
+test("PR#6 r2 regression: volume detach/blur/lostcapture/reject handling and calibration cancel rollback", async () => {
+  const root = createEl("DIV");
+  const volTrack = root.append(createEl("DIV", { attrs: { "data-cd-volume-track": "" }, rect: { left: 0, top: 0, width: 20, height: 100 } }));
+  volTrack.append(createEl("SPAN", { attrs: { "data-cd-volume-thumb": "" } }));
+
+  // 1. detach() during drag with newer pending remote state restores & previews newer volume
+  const previews = [];
+  const detachCtrl = new WidgetVolumeController({
+    getElement: () => root,
+    getDeckState: () => ({ seq: 1, volume: 0.8 }),
+    previewVolume: g => previews.push(g),
+    transportVolume: async () => ({ ok: true })
+  });
+  detachCtrl.attach();
+  volTrack.dispatch("pointerdown", { button: 0, pointerId: 1, clientY: 80 });
+  detachCtrl.syncFromDeckState({ seq: 2, volume: 0.25 });
+  detachCtrl.detach();
+  const expectedNewPct = volumeGainToPercent(0.25);
+  assert.equal(detachCtrl.getUiPercent(), expectedNewPct);
+  assert.equal(previews.at(-1), volumePercentToGain(expectedNewPct));
+
+  // detach() without newer state falls back to startValue
+  previews.length = 0;
+  detachCtrl.attach();
+  volTrack.dispatch("pointerdown", { button: 0, pointerId: 2, clientY: 80 });
+  detachCtrl.detach();
+  assert.equal(detachCtrl.getUiPercent(), expectedNewPct);
+  assert.equal(previews.at(-1), volumePercentToGain(expectedNewPct));
+
+  // 2. blur and lostpointercapture cancel volume drag without committing
+  let volCommits = 0;
+  previews.length = 0;
+  const cancelVol = new WidgetVolumeController({
+    getElement: () => root,
+    getDeckState: () => ({ seq: 5, volume: 0.8 }),
+    previewVolume: g => previews.push(g),
+    transportVolume: async () => { volCommits += 1; return { ok: true }; }
+  });
+  const startPct = volumeGainToPercent(0.8);
+  cancelVol.attach();
+  volTrack.dispatch("pointerdown", { button: 0, pointerId: 3, clientY: 40 });
+  await winReg.dispatch("blur", {});
+  assert.equal(volCommits, 0);
+  assert.equal(cancelVol.getUiPercent(), startPct);
+  assert.equal(previews.at(-1), volumePercentToGain(startPct));
+
+  volTrack.dispatch("pointerdown", { button: 0, pointerId: 4, clientY: 30 });
+  await volTrack.dispatch("lostpointercapture", { pointerId: 4 });
+  assert.equal(volCommits, 0);
+  assert.equal(cancelVol.getUiPercent(), startPct);
+  assert.equal(previews.at(-1), volumePercentToGain(startPct));
+  cancelVol.detach();
+
+  // 3. Pre-commit remote update survives rejected ({ ok: false }) RPC without flashing stale startValue
+  let resolveRpc;
+  let rejectRpc;
+  previews.length = 0;
+  let liveDeck = { seq: 10, volume: 0.8 };
+  const rejectCtrl = new WidgetVolumeController({
+    getElement: () => root,
+    getDeckState: () => liveDeck,
+    previewVolume: g => previews.push(g),
+    transportVolume: () => new Promise((resolve, reject) => { resolveRpc = resolve; rejectRpc = reject; })
+  });
+  rejectCtrl.attach();
+  volTrack.dispatch("pointerdown", { button: 0, pointerId: 5, clientY: 40 });
+  const upReject = docReg.dispatch("pointerup", { pointerId: 5 });
+  // Wait: simulate pre-commit update before pointerup
+  resolveRpc({ ok: true, command: { seq: 11, volume: 0.6 } });
+  await upReject;
+
+  previews.length = 0;
+  liveDeck = { seq: 10, volume: 0.8 };
+  const rejectCtrl2 = new WidgetVolumeController({
+    getElement: () => root,
+    getDeckState: () => liveDeck,
+    previewVolume: g => previews.push(g),
+    transportVolume: () => new Promise((resolve, reject) => { resolveRpc = resolve; rejectRpc = reject; })
+  });
+  rejectCtrl.detach();
+  rejectCtrl2.attach();
+  volTrack.dispatch("pointerdown", { button: 0, pointerId: 6, clientY: 40 });
+  rejectCtrl2.syncFromDeckState({ seq: 12, volume: 0.2 });
+  const upFail = docReg.dispatch("pointerup", { pointerId: 6 });
+  previews.length = 0;
+  const expectedFailPct = volumeGainToPercent(0.2);
+  resolveRpc({ ok: false, reason: "denied" });
+  await upFail;
+  assert.equal(rejectCtrl2.getUiPercent(), expectedFailPct);
+  assert.equal(Number(volTrack.dataset.volumeValue), expectedFailPct);
+  assert.deepEqual(previews, [volumePercentToGain(expectedFailPct)]);
+
+  // Thrown RPC also converges to pre-commit newer state
+  volTrack.dispatch("pointerdown", { button: 0, pointerId: 7, clientY: 40 });
+  rejectCtrl2.syncFromDeckState({ seq: 13, volume: 0.35 });
+  const upThrow = docReg.dispatch("pointerup", { pointerId: 7 });
+  previews.length = 0;
+  const expectedThrowPct = volumeGainToPercent(0.35);
+  rejectRpc(new Error("socket dropped"));
+  await assert.rejects(() => upThrow, /socket dropped/);
+  assert.equal(rejectCtrl2.getUiPercent(), expectedThrowPct);
+  assert.equal(Number(volTrack.dataset.volumeValue), expectedThrowPct);
+  assert.deepEqual(previews, [volumePercentToGain(expectedThrowPct)]);
+
+  // Successful RPC without seq must NOT let pre-commit older/unknown state overwrite committed value
+  volTrack.dispatch("pointerdown", { button: 0, pointerId: 8, clientY: 40 });
+  rejectCtrl2.syncFromDeckState({ seq: 13, volume: 0.1 });
+  const upOkNoSeq = docReg.dispatch("pointerup", { pointerId: 8 });
+  resolveRpc({ ok: true });
+  await upOkNoSeq;
+  assert.equal(rejectCtrl2.getUiPercent(), 60);
+  rejectCtrl2.detach();
+
+  // 4. Calibration controller cancels on lostpointercapture, blur, pointercancel and commits on pointerup
+  const calShell = root.append(createEl("DIV", { classes: ["cd-player-shell"], rect: { left: 0, top: 0, width: 1000, height: 500 } }));
+  const zone = calShell.append(createEl("DIV", { attrs: { "data-cd-cal-zone": "buttonPlay" }, rect: { left: 100, top: 100, width: 100, height: 50 } }));
+  zone.style.cssText = "left:10%;top:20%;";
+  let calSaves = 0;
+  const cal = new WidgetCalibrationController({
+    getElement: () => root,
+    canEdit: () => true,
+    getCanvas: () => ({ width: 1434, height: 887 }),
+    saveArea: async () => { calSaves += 1; }
+  });
+  cal.attach();
+  for (const [evType, target] of [["lostpointercapture", zone], ["blur", null], ["pointercancel", null]]) {
+    zone.dispatch("pointerdown", { button: 0, pointerId: 15, clientX: 110, clientY: 110 });
+    docReg.dispatch("pointermove", { pointerId: 15, clientX: 250, clientY: 200 });
+    assert.notEqual(zone.style.cssText, "left:10%;top:20%;");
+    if (evType === "blur") await winReg.dispatch("blur", {});
+    else if (target) await target.dispatch(evType, { pointerId: 15 });
+    else await docReg.dispatch(evType, { pointerId: 15 });
+    assert.equal(calSaves, 0);
+    assert.equal(zone.style.cssText, "left:10%;top:20%;");
+    assert.equal(cal.active, false);
+  }
+  zone.dispatch("pointerdown", { button: 0, pointerId: 16, clientX: 110, clientY: 110 });
+  await docReg.dispatch("pointerup", { pointerId: 16 });
+  assert.equal(calSaves, 1);
+  cal.detach();
+});
+
+test("PR#6 r2 regression: CassetteWidget ignores pointerdown while render is in flight and resumes afterward", async () => {
+  const dom = buildWidgetDomTree();
+  let releaseRender;
+  renderBehavior = async (app) => {
+    app.element = dom.appRoot;
+    app.rendered = true;
+    await app._onRender({}, {});
+    return app;
+  };
+  const widget = await openWidget({ force: true, silent: true });
+
+  // Start an async render; gestures on old DOM while render is pending must be ignored
+  renderBehavior = async (app) => {
+    await new Promise(resolve => { releaseRender = resolve; });
+    app.element = dom.appRoot;
+    app.rendered = true;
+    await app._onRender({}, {});
+    return app;
+  };
+  const pendingRender = widget.render({ force: true });
+  dom.shell.dispatch("pointerdown", { button: 0, pointerId: 30, clientX: 50, clientY: 50, target: dom.shell });
+  dom.resizeHandle.dispatch("pointerdown", { button: 0, pointerId: 31, clientX: 100 });
+  dom.volTrack.dispatch("pointerdown", { button: 0, pointerId: 32, clientY: 50 });
+  assert.equal(dom.appRoot.classList.contains("is-dragging"), false);
+  assert.equal(dom.appRoot.classList.contains("is-resizing"), false);
+  assert.equal(dom.volTrack.classList.contains("is-dragging"), false);
+  assert.equal(documentListeners.get("pointermove")?.size ?? 0, 0);
+
+  releaseRender();
+  await pendingRender;
+
+  // Gestures work again after render resolves
+  dom.shell.dispatch("pointerdown", { button: 0, pointerId: 33, clientX: 50, clientY: 50, target: dom.shell });
+  assert.equal(dom.appRoot.classList.contains("is-dragging"), true);
+  await docReg.dispatch("pointerup", { pointerId: 33 });
+  assert.equal(dom.appRoot.classList.contains("is-dragging"), false);
+
+  // Gestures also work again after a rejected render
+  renderBehavior = "throw";
+  await assert.rejects(() => widget.render({ force: true }), /render boom/);
+  dom.volTrack.dispatch("pointerdown", { button: 0, pointerId: 34, clientY: 50 });
+  assert.equal(dom.volTrack.classList.contains("is-dragging"), true);
+  await docReg.dispatch("pointercancel", { pointerId: 34 });
+  assert.equal(dom.volTrack.classList.contains("is-dragging"), false);
 });

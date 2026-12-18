@@ -6,6 +6,7 @@ export class WidgetCalibrationController {
   #canEdit;
   #getCanvas;
   #saveArea;
+  #canStart;
   #state = null;
 
   #bound = [];
@@ -15,12 +16,13 @@ export class WidgetCalibrationController {
 
   get active() { return Boolean(this.#state || this.#ending); }
 
-  constructor({ getElement, onInteractionEnd, canEdit, getCanvas, saveArea } = {}) {
+  constructor({ getElement, onInteractionEnd, canEdit, getCanvas, saveArea, canStart } = {}) {
     this.#getElement = getElement;
     this.#onInteractionEnd = onInteractionEnd;
     this.#canEdit = canEdit;
     this.#getCanvas = getCanvas;
     this.#saveArea = saveArea;
+    this.#canStart = canStart;
   }
 
   attach() {
@@ -42,11 +44,12 @@ export class WidgetCalibrationController {
     this.#release?.();
     this.#release = null;
     this.#state.zone.classList.remove("is-editing");
+    this.#state.zone.style.cssText = this.#state.initialCssText;
     this.#state = null;
   }
 
   #onStart = (event) => {
-    if (this.active || event.button !== 0) return;
+    if (this.active || event.button !== 0 || this.#canStart?.() === false) return;
     const zone = event.currentTarget;
     const shell = this.#getElement?.()?.querySelector?.(".cd-player-shell");
     const canvas = this.#getCanvas?.();
@@ -75,7 +78,8 @@ export class WidgetCalibrationController {
       startY: event.clientY,
       shellRect,
       canvas,
-      startArea
+      startArea,
+      initialCssText: zone.style.cssText
     };
 
     zone.classList.add("is-editing");
@@ -108,14 +112,19 @@ export class WidgetCalibrationController {
     state.zone.style.cssText = `${areaStyle(area, state.canvas)} ${state.zone.dataset.baseStyle ?? ""}`;
   };
 
-  #onEnd = async () => {
+  #onEnd = async (event) => {
     const state = this.#state;
     if (!state) return;
+    const cancelled = event?.type !== "pointerup";
     this.#release = null;
     this.#state = null;
     this.#ending = true;
     try {
       state.zone.classList.remove("is-editing");
+      if (cancelled) {
+        state.zone.style.cssText = state.initialCssText;
+        return;
+      }
 
       const shell = this.#getElement?.()?.querySelector?.(".cd-player-shell");
       if (shell && state.id) {

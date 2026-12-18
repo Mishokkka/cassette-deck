@@ -24,7 +24,7 @@ const CASSETTE_WHEEL_POSITIONS = Object.freeze({
   left: { x: 138, y: 116 },
   right: { x: 387, y: 117 }
 });
-const DEFAULT_REEL_SPIN = Object.freeze({ active: false, fast: false, durationMs: 1600, direction: "forward" });
+const DEFAULT_REEL_SPIN = Object.freeze({ active: false, fast: false, durationMs: 1650, direction: "forward" });
 
 const OVERLAY_TOOL_DEFS = Object.freeze([
   { action: "open-settings", icon: "fa-solid fa-gear", title: "Настройки модуля" },
