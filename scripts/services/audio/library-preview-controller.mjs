@@ -20,6 +20,9 @@ export class LibraryPreviewController {
   #active = null;
   #generation = 0;
   #volumeMultiplier = 1;
+  #starting = false;
+  #latestEffects = null;
+  #effectsVersion = 0;
   #onStateChange;
   #createHandle;
 
@@ -65,21 +68,35 @@ export class LibraryPreviewController {
     });
     this.#handle = handle;
     this.#active = { cassetteId, trackId, path: cleanPath };
+    this.#latestEffects = effects ?? {};
+    const startEffectsVersion = ++this.#effectsVersion;
+    this.#starting = true;
     this.#onStateChange?.(this.getState());
 
     try {
-      const result = await handle.play({
-        offset: 0,
-        volume,
-        playbackRate: options.playbackRate,
-        loop: false,
-        fadeInMs: 0,
-        nativeEffects: options.nativeEffects,
-        isCurrent
-      });
+      let result;
+      try {
+        result = await handle.play({
+          offset: 0,
+          volume,
+          playbackRate: options.playbackRate,
+          loop: false,
+          fadeInMs: 0,
+          nativeEffects: options.nativeEffects,
+          isCurrent
+        });
+      } finally {
+        if (isCurrent()) this.#starting = false;
+      }
       if (!isCurrent() || result?.ignored) {
         if (this.#handle === handle) this.stop();
         return { ok: true, ignored: true };
+      }
+      if (this.#effectsVersion !== startEffectsVersion && this.#latestEffects) {
+        await this.updateEffects(this.#latestEffects);
+        if (!isCurrent()) return { ok: true, ignored: true };
+      } else {
+        this.refreshPersonalVolume();
       }
       return { ok: true, playing: true };
     } catch (error) {
@@ -93,15 +110,30 @@ export class LibraryPreviewController {
   }
 
   async updateEffects(effects = {}) {
-    if (!this.#handle || !this.#active) return { ok: true, skipped: true };
-    const options = EffectsService.getPlaybackOptions(effects ?? {}, { forceEffectsEnabled: true });
+    const handle = this.#handle;
+    const generation = this.#generation;
+    if (!handle || !this.#active) return { ok: true, skipped: true };
+    this.#latestEffects = effects ?? {};
+    const version = ++this.#effectsVersion;
+    const options = EffectsService.getPlaybackOptions(this.#latestEffects, { forceEffectsEnabled: true });
     this.#volumeMultiplier = options.volumeMultiplier;
+    if (this.#starting) {
+      return { ok: true, deferred: true, preset: options.preset, playbackRate: options.playbackRate };
+    }
+    try {
+      await handle.refreshEffects?.({
+        playbackRate: options.playbackRate,
+        nativeEffects: options.nativeEffects
+      });
+    } catch (error) {
+      if (generation === this.#generation) logger.warn("Library preview effect refresh failed.", error);
+      return { ok: false, reason: error?.message ?? "refresh failed" };
+    }
+    if (generation !== this.#generation || this.#handle !== handle || version !== this.#effectsVersion) {
+      return { ok: true, ignored: true };
+    }
     const volume = normalizeVolume(0.8, this.#volumeMultiplier * readPersonalGain());
-    await this.#handle.refreshEffects?.({
-      playbackRate: options.playbackRate,
-      nativeEffects: options.nativeEffects
-    });
-    this.#handle.setVolume?.(volume);
+    handle.setVolume?.(volume);
     return { ok: true, preset: options.preset, playbackRate: options.playbackRate, volume };
   }
 
@@ -131,6 +163,8 @@ export class LibraryPreviewController {
     this.#handle = null;
     this.#active = null;
     this.#volumeMultiplier = 1;
+    this.#starting = false;
+    this.#latestEffects = null;
     if (handle) {
       try {
         handle.destroy?.();

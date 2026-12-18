@@ -162,7 +162,9 @@ export async function writeLibrary(library, { expectedRevision = null } = {}) {
     const { CassetteSocket } = await import("../core/socket.mjs");
     saved = await CassetteSocket.writeLibrary(library, { expectedRevision });
   }
-  if (Number.isFinite(Number(saved?.revision))) lastWrittenRevision = Number(saved.revision);
+  if (saved?.revision !== null && saved?.revision !== undefined && Number.isFinite(Number(saved.revision))) {
+    lastWrittenRevision = Number(saved.revision);
+  }
   return saved;
 }
 

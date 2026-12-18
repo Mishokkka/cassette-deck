@@ -199,7 +199,7 @@
                         <input type="text" data-track-field="title" value="{{title}}" autocomplete="off">
                       </label>
                       <div class="cd-track-row__actions">
-                        <button type="button" class="cd-icon-button {{#if isPreviewing}}is-previewing{{/if}}" data-action="preview-track" title="Локальная предпрослушка" aria-label="Предпрослушка дорожки">
+                        <button type="button" class="cd-icon-button {{#if isPreviewing}}is-previewing{{/if}}" data-action="preview-track" title="{{#if isPreviewing}}Остановить предпрослушку{{else}}Локальная предпрослушка{{/if}}" aria-label="Предпрослушка дорожки" aria-pressed="{{#if isPreviewing}}true{{else}}false{{/if}}">
                           <i class="fa-solid {{#if isPreviewing}}fa-stop{{else}}fa-headphones{{/if}}"></i>
                         </button>
                         <button type="button" class="cd-icon-button" data-action="move-track-up" title="Поднять дорожку">

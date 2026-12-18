@@ -39,8 +39,10 @@ export function isEditableElementFocused(doc = globalThis.document) {
   const tag = String(active.tagName || "").toUpperCase();
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
   if (active.isContentEditable) return true;
+  const hasAttr = Boolean(active.hasAttribute?.("contenteditable"));
   const contentEditable = String(active.getAttribute?.("contenteditable") ?? "").toLowerCase();
-  if (contentEditable === "" && active.hasAttribute?.("contenteditable")) return true;
+  if (hasAttr && contentEditable === "false") return false;
+  if (contentEditable === "" && hasAttr) return true;
   if (contentEditable === "true" || contentEditable === "plaintext-only") return true;
   return Boolean(active.closest?.("input, textarea, select, [contenteditable=''], [contenteditable='true'], [contenteditable='plaintext-only'], .ProseMirror"));
 }
@@ -53,7 +55,7 @@ export function registerKeybindings() {
     restricted: false,
     precedence: globalThis.CONST?.KEYBINDING_PRECEDENCE?.NORMAL ?? 0,
     onDown: (context) => {
-      if (context?.isRepeat || isEditableElementFocused() || !canOpenWidget(game.user)) return false;
+      if (context?.event?.repeat || context?.isRepeat || isEditableElementFocused() || !canOpenWidget(game.user)) return false;
       void toggleWidget();
       return true;
     }
@@ -115,7 +117,7 @@ export function registerHooks() {
     const widget = getWidget();
     if (widget && !canOpenWidget(game.user)) void closeWidget();
     else rerenderIfRendered(widget);
-    ui.controls?.render?.({ reset: true });
+    if (ui.controls?.rendered !== false) ui.controls?.render?.({ reset: true });
     rerenderIfRendered(getPermissionsApp());
     rerenderIfRendered(getDiagnosticsApp());
   });
@@ -174,8 +176,8 @@ export function registerHooks() {
     SyncService.refreshAuthority({ reason: "user-activity" });
     if ("role" in changes) {
       Hooks.callAll(HOOKS.permissionsChanged);
-      getLibraryApp()?.handleExternalLibraryChange?.();
     }
+    getLibraryApp()?.refreshUsers?.();
   });
 
   logger.log("Hooks registered.");

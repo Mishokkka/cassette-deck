@@ -227,11 +227,13 @@ export async function buildWidgetContext({
   const canBrowseUnlocked = game.user.isGM || canUseControl("browseUnlocked");
   const canCloseLid = game.user.isGM || canOpenWidget(game.user);
   const canSelectCassette = game.user.isGM || canUseControl("selectCassette");
-  const canViewTranscript = Boolean(selectedCassette && (game.user.isGM || isCassetteVisibleToUser(selectedCassette, game.user)));
-  const transcriptText = canViewTranscript ? String(selectedTrack?.transcript ?? "").trim() : "";
+  const canViewCassette = Boolean(selectedCassette && (game.user.isGM || isCassetteVisibleToUser(selectedCassette, game.user)));
+  const transcriptText = canViewCassette ? String(selectedTrack?.transcript ?? "").trim() : "";
   const hasTranscript = Boolean(transcriptText);
-  const trackCounter = formatTrackCounter(selectedCassette, selectedTrack);
-  const tickerText = selectedTrack?.title || (selectedCassette ? selectedCassette.title : "Кассета не выбрана");
+  const trackCounter = canViewCassette ? formatTrackCounter(selectedCassette, selectedTrack) : "--/--";
+  const tickerText = !selectedCassette
+    ? "Кассета не выбрана"
+    : (canViewCassette ? (selectedTrack?.title || selectedCassette.title) : "Скрытая запись");
   const controls = buildWidgetControls(game.user);
   const duration = resolveDuration?.(selectedTrack, runtime) ?? null;
   const reelSpin = resolveReelSpin(runtime, deckState);

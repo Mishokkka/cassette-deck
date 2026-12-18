@@ -51,8 +51,28 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
   async _onRender(context, options) {
     await super._onRender(context, options);
     this.element.removeEventListener("click", this.#onActionClick);
+    this.element.removeEventListener("input", this.#onPathChange);
+    this.element.removeEventListener("change", this.#onPathChange);
     this.element.addEventListener("click", this.#onActionClick);
+    this.element.addEventListener("input", this.#onPathChange);
+    this.element.addEventListener("change", this.#onPathChange);
   }
+
+  #setRowInvalid(row, invalid) {
+    if (!row) return;
+    const isInvalid = Boolean(invalid);
+    row.classList?.toggle("is-invalid", isInvalid);
+    const warning = row.querySelector?.("[data-sfx-warning]");
+    if (warning) warning.hidden = !isInvalid;
+  }
+
+  #onPathChange = (event) => {
+    const input = event.target?.closest?.("[data-sfx-path]");
+    if (!input || !this.element?.contains?.(input)) return;
+    const path = String(input.value || "").trim();
+    const invalid = Boolean(path) && !isSafeAudioPath(path, { allowRemote: false });
+    this.#setRowInvalid(input.closest?.("[data-sfx-row]"), invalid);
+  };
 
   #onActionClick = async (event) => {
     const button = event.target?.closest?.("[data-action]");
@@ -82,7 +102,7 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
       const invalid = Boolean(path) && !isSafeAudioPath(path, { allowRemote: false });
       if (invalid) invalidIds.push(action.id);
       const row = Array.from(form.querySelectorAll?.("[data-sfx-row]") ?? []).find((node) => node.dataset?.sfxAction === action.id);
-      row?.classList?.toggle("is-invalid", invalid);
+      this.#setRowInvalid(row, invalid);
     }
     if (invalidIds.length) {
       ui.notifications.error(`Cassette Deck: небезопасный или неподдерживаемый путь SFX (${invalidIds.join(", ")}).`);
@@ -136,7 +156,10 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
       type: "audio",
       current: input.value || "",
       callback: (path) => {
+        if (!this.rendered || !row?.isConnected) return;
         input.value = path;
+        const cleanPath = String(path || "").trim();
+        this.#setRowInvalid(row, Boolean(cleanPath) && !isSafeAudioPath(cleanPath, { allowRemote: false }));
         input.dispatchEvent(new Event("change", { bubbles: true }));
       }
     }).render(picker ? { force: true } : true);
@@ -146,11 +169,14 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
     const input = row?.querySelector?.("[data-sfx-path]");
     if (!input) return;
     input.value = "";
+    this.#setRowInvalid(row, false);
     input.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
   async _preClose(options) {
     this.element?.removeEventListener?.("click", this.#onActionClick);
+    this.element?.removeEventListener?.("input", this.#onPathChange);
+    this.element?.removeEventListener?.("change", this.#onPathChange);
     await super._preClose?.(options);
   }
 }

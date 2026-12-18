@@ -46,9 +46,7 @@
               <i class="fa-solid fa-folder-open"></i>
             </button>
           </div>
-          {{#if pathIsInvalid}}
-            <small class="cd-sfx-row__warning">Небезопасный путь или неподдерживаемое расширение.</small>
-          {{/if}}
+          <small class="cd-sfx-row__warning" data-sfx-warning {{#unless pathIsInvalid}}hidden{{/unless}}>Небезопасный путь или неподдержиемое расширение.</small>
         </div>
         <div class="cd-sfx-row__actions">
           <button type="button" class="cd-mini-button" data-action="test-sfx" data-sfx-action="{{id}}" title="Проверить" aria-label="Проверить {{label}}">

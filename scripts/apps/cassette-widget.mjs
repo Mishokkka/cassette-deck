@@ -527,8 +527,18 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     const viewport = root?.querySelector?.("[data-cd-ticker-viewport]");
     const ticker = root?.querySelector?.("[data-cd-ticker]");
     if (!viewport || !ticker) return;
-    const rect = viewport.getBoundingClientRect?.();
-    const viewportWidth = Math.max(0, Math.round(Number(rect?.width ?? 0) || 0));
+    const parsePx = (value) => Number.parseFloat(value) || 0;
+    const viewportStyle = typeof getComputedStyle === "function" ? getComputedStyle(viewport) : null;
+    const paddingX = parsePx(viewportStyle?.paddingLeft) + parsePx(viewportStyle?.paddingRight);
+    const borderX = parsePx(viewportStyle?.borderLeftWidth) + parsePx(viewportStyle?.borderRightWidth);
+    const clientWidth = Number(viewport.clientWidth);
+    let viewportWidth = 0;
+    if (Number.isFinite(clientWidth) && clientWidth > 0) {
+      viewportWidth = Math.max(0, Math.round(clientWidth - paddingX));
+    } else {
+      const rect = viewport.getBoundingClientRect?.();
+      viewportWidth = Math.max(0, Math.round((Number(rect?.width ?? 0) || 0) - paddingX - borderX));
+    }
     if (viewportWidth <= 0) return;
     const style = typeof getComputedStyle === "function" ? getComputedStyle(ticker) : null;
     const font = style?.font || `${style?.fontWeight || "600"} ${style?.fontSize || "12px"} ${style?.fontFamily || "sans-serif"}`;
@@ -536,14 +546,19 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     const measureKey = `${viewportWidth}|${font}|${text}`;
     if (!force && measureKey === this.#lastTickerMeasureKey) return;
     this.#lastTickerMeasureKey = measureKey;
-    const canvas = this.#titleMeasureCanvas ??= document.createElement?.("canvas");
-    const context = canvas?.getContext?.("2d");
+    const scrollWidth = Number(ticker.scrollWidth);
     let textWidth = 0;
-    if (context) {
-      context.font = font;
-      textWidth = Number(context.measureText(text)?.width ?? 0) || 0;
+    if (Number.isFinite(scrollWidth) && scrollWidth > 0) {
+      textWidth = scrollWidth;
     } else {
-      textWidth = Number(ticker.scrollWidth ?? ticker.getBoundingClientRect?.()?.width ?? 0) || 0;
+      const canvas = this.#titleMeasureCanvas ??= document.createElement?.("canvas");
+      const context = canvas?.getContext?.("2d");
+      if (context) {
+        context.font = font;
+        textWidth = Number(context.measureText(text)?.width ?? 0) || 0;
+      } else {
+        textWidth = Number(ticker.getBoundingClientRect?.()?.width ?? 0) || 0;
+      }
     }
     const overflow = Math.ceil(textWidth - viewportWidth);
     if (overflow > 2 && text) {
@@ -566,7 +581,7 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     const rect = anchor?.getBoundingClientRect?.();
     const bottom = Number(rect?.bottom ?? 0);
     const viewportHeight = Number(window.innerHeight || 900) || 900;
-    const available = Math.max(96, Math.floor(viewportHeight - bottom - 16));
+    const available = Math.max(48, Math.floor(viewportHeight - bottom - 16));
     transcript.style.maxHeight = `${available}px`;
   }
 
@@ -666,7 +681,7 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
 
   refreshLibrary() {
     if (this.#closing) return;
-    if (!this.rendered) return this.requestRender();
+    if (!this.rendered) return;
     if (!this.element) return;
     const drawer = this.element.querySelector(".cd-library-drawer");
     if (drawer) {
@@ -701,9 +716,9 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     const titleWasHidden = Boolean(titleBox?.hidden);
     hidden(".cd-player-shell__lid--open", !state.lidOpen);
     hidden(".cd-player-shell__lid--closed", state.lidOpen);
-    hidden('[data-action="close-lid"]', !state.lidOpen);
+    hidden('.cd-library-drawer [data-action="close-lid"]', !state.lidOpen);
     hidden('.cd-library-drawer [data-action="open-lid"]', state.lidOpen);
-    hidden('[data-action="transport-eject"]', !cassette);
+    hidden('.cd-library-drawer [data-action="transport-eject"]', !cassette);
     hidden(".cd-player-shell__cassette-layer", !cassette);
     hidden("[data-cd-cassette-title]", !cassette);
     const label = root.querySelector("[data-cd-cassette-title-text]");
@@ -756,6 +771,8 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
       const openState = resolveOpenButtonState({ lidOpen: Boolean(state.lidOpen), canBrowseUnlocked, canCloseLid });
       openButton.dataset.action = openState.action;
       openButton.title = openState.allowed ? openState.title : `${openState.title} · Нет доступа к этой кнопке`;
+      const openImg = openButton.querySelector?.(".cd-shell-button__image");
+      if (openImg) openImg.alt = openButton.title;
       openButton.disabled = !openState.allowed;
       openButton.classList?.toggle("is-disabled", !openState.allowed);
       if (openState.allowed) openButton.removeAttribute?.("aria-disabled");
@@ -778,18 +795,20 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     const widgetRoot = root.matches?.("[data-cd-widget]") ? root : root.querySelector("[data-cd-widget]");
     widgetRoot?.classList.toggle("is-debug", debug);
     root.querySelector('[data-action="toggle-debug-overlay"]')?.classList.toggle("is-active", debug);
+    const canViewCassette = Boolean(cassette && (game.user?.isGM || isCassetteVisibleToUser(cassette, game.user)));
     const counter = root.querySelector("[data-cd-track-counter]");
-    if (counter) counter.textContent = formatTrackCounter(cassette, track);
+    if (counter) counter.textContent = canViewCassette ? formatTrackCounter(cassette, track) : "--/--";
     const ticker = root.querySelector("[data-cd-ticker]");
     if (ticker) {
-      const nextTicker = track?.title || (cassette ? cassette.title : "Кассета не выбрана");
+      const nextTicker = !cassette
+        ? "Кассета не выбрана"
+        : (canViewCassette ? (track?.title || cassette.title) : "Скрытая запись");
       if (ticker.textContent !== nextTicker) ticker.textContent = nextTicker;
       this.#updateTickerOverflow();
     }
-    const canViewTranscript = Boolean(cassette && (game.user?.isGM || isCassetteVisibleToUser(cassette, game.user)));
-    const transcriptText = canViewTranscript ? String(track?.transcript ?? "").trim() : "";
+    const transcriptText = canViewCassette ? String(track?.transcript ?? "").trim() : "";
     const hasTranscript = Boolean(transcriptText);
-    const nextTrackKey = `${cassette?.id ?? ""}:${track?.id ?? ""}:${canViewTranscript ? "1" : "0"}`;
+    const nextTrackKey = `${cassette?.id ?? ""}:${track?.id ?? ""}:${canViewCassette ? "1" : "0"}`;
     if (!hasTranscript || nextTrackKey !== this.#transcriptTrackKey) this.#transcriptOpen = false;
     this.#transcriptTrackKey = nextTrackKey;
     const transcriptBtn = root.querySelector('[data-action="toggle-transcript"]');
