@@ -1,5 +1,6 @@
 import { DEFAULT_TRANSPORT_SFX, SETTINGS, TEMPLATES } from "../core/constants.mjs";
 import { getSetting, setSetting } from "../core/settings.mjs";
+import { isSafeAudioPath } from "../models/validators.mjs";
 import { EffectsService, normalizeTransportSfxSettings, TRANSPORT_SFX_ACTIONS } from "../services/effects-service.mjs";
 
 const AppApi = globalThis.foundry?.applications?.api ?? {};
@@ -36,10 +37,14 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
       enabled,
       fallbackSynth: Boolean(sfx.fallbackSynth),
       volume: Math.round(Number(sfx.volume ?? DEFAULT_TRANSPORT_SFX.volume) * 100),
-      actions: TRANSPORT_SFX_ACTIONS.map((action) => ({
-        ...action,
-        path: sfx.actions?.[action.id] ?? ""
-      }))
+      actions: TRANSPORT_SFX_ACTIONS.map((action) => {
+        const path = sfx.actions?.[action.id] ?? "";
+        return {
+          ...action,
+          path,
+          pathIsInvalid: Boolean(path) && !isSafeAudioPath(path, { allowRemote: false })
+        };
+      })
     };
   }
 
@@ -70,8 +75,18 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
     const formData = new FormData(form);
     const actions = {};
 
+    const invalidIds = [];
     for (const action of TRANSPORT_SFX_ACTIONS) {
-      actions[action.id] = String(formData.get(`sfx.${action.id}`) || "").trim();
+      const path = String(formData.get(`sfx.${action.id}`) || "").trim();
+      actions[action.id] = path;
+      const invalid = Boolean(path) && !isSafeAudioPath(path, { allowRemote: false });
+      if (invalid) invalidIds.push(action.id);
+      const row = Array.from(form.querySelectorAll?.("[data-sfx-row]") ?? []).find((node) => node.dataset?.sfxAction === action.id);
+      row?.classList?.toggle("is-invalid", invalid);
+    }
+    if (invalidIds.length) {
+      ui.notifications.error(`Cassette Deck: небезопасный или неподдерживаемый путь SFX (${invalidIds.join(", ")}).`);
+      return false;
     }
 
     const volume = Math.min(1, Math.max(0, Number(formData.get("volume") || 70) / 100));
@@ -98,6 +113,11 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
     const formData = new FormData(form);
     const actions = {};
     for (const entry of TRANSPORT_SFX_ACTIONS) actions[entry.id] = String(formData.get(`sfx.${entry.id}`) || "").trim();
+    const selectedPath = actions[action] ?? "";
+    if (selectedPath && !isSafeAudioPath(selectedPath, { allowRemote: false })) {
+      ui.notifications.warn("Cassette Deck: проверка не выполнена — небезопасный или неподдерживаемый путь SFX.");
+      return false;
+    }
     const volume = Math.min(1, Math.max(0, Number(formData.get("volume") || 70) / 100));
     const fallbackSynth = formData.get("fallbackSynth") === "on";
     await EffectsService.playTransportClick(action, {

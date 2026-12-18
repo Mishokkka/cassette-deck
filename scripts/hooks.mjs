@@ -1,10 +1,10 @@
 import { EffectsService } from "./services/effects-service.mjs";
-import { HOOKS } from "./core/constants.mjs";
+import { HOOKS, MODULE_ID } from "./core/constants.mjs";
 import { AuthorityService } from "./core/authority.mjs";
 import { logger } from "./core/logger.mjs";
 import { canOpenWidget } from "./core/permissions.mjs";
 import { CassetteSocket } from "./core/socket.mjs";
-import { closeWidget, getWidget } from "./apps/cassette-widget.mjs";
+import { closeWidget, getWidget, toggleWidget } from "./apps/cassette-widget.mjs";
 import { getLibraryApp } from "./apps/cassette-library-app.mjs";
 import { getPermissionsApp } from "./apps/permissions-app.mjs";
 import { getDiagnosticsApp } from "./apps/diagnostics-app.mjs";
@@ -33,6 +33,33 @@ async function broadcastResult(result, label) {
   }
 }
 
+export function isEditableElementFocused(doc = globalThis.document) {
+  const active = doc?.activeElement;
+  if (!active) return false;
+  const tag = String(active.tagName || "").toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (active.isContentEditable) return true;
+  const contentEditable = String(active.getAttribute?.("contenteditable") ?? "").toLowerCase();
+  if (contentEditable === "" && active.hasAttribute?.("contenteditable")) return true;
+  if (contentEditable === "true" || contentEditable === "plaintext-only") return true;
+  return Boolean(active.closest?.("input, textarea, select, [contenteditable=''], [contenteditable='true'], [contenteditable='plaintext-only'], .ProseMirror"));
+}
+
+export function registerKeybindings() {
+  game.keybindings?.register?.(MODULE_ID, "toggleWidget", {
+    name: "Открыть / закрыть кассетный проигрыватель",
+    hint: "Переключает отображение виджета Cassette Deck. По умолчанию клавиша не назначена.",
+    editable: [],
+    restricted: false,
+    precedence: globalThis.CONST?.KEYBINDING_PRECEDENCE?.NORMAL ?? 0,
+    onDown: (context) => {
+      if (context?.isRepeat || isEditableElementFocused() || !canOpenWidget(game.user)) return false;
+      void toggleWidget();
+      return true;
+    }
+  });
+}
+
 export function registerHooks() {
   Hooks.on(HOOKS.effectsEnabledChanged, () => {
     if (isMigrationInProgress()) return;
@@ -45,7 +72,7 @@ export function registerHooks() {
       .catch(error => logger.warn("Effects reconciliation failed.", error));
   });
 
-  Hooks.on(HOOKS.libraryChanged, () => {
+  Hooks.on(HOOKS.libraryChanged, (library) => {
     invalidateLibraryCache();
     getWidget()?.invalidatePreloadWarmKey?.();
     PreloadService.invalidateWarm("library-changed");
@@ -60,7 +87,7 @@ export function registerHooks() {
       }
     }
     getWidget()?.refreshLibrary?.();
-    getLibraryApp()?.handleExternalLibraryChange?.();
+    getLibraryApp()?.handleExternalLibraryChange?.(library);
     rerenderIfRendered(getDiagnosticsApp());
   });
 
@@ -88,6 +115,7 @@ export function registerHooks() {
     const widget = getWidget();
     if (widget && !canOpenWidget(game.user)) void closeWidget();
     else rerenderIfRendered(widget);
+    ui.controls?.render?.({ reset: true });
     rerenderIfRendered(getPermissionsApp());
     rerenderIfRendered(getDiagnosticsApp());
   });
@@ -96,6 +124,7 @@ export function registerHooks() {
     if (runtime?.personalVolumeChanged) {
       AudioEngine.refreshPersonalVolume?.();
       EffectsService.refreshPersonalVolume?.();
+      getLibraryApp()?.refreshPreviewVolume?.();
     }
     const widget = getWidget();
     rerenderIfRendered(getDiagnosticsApp());
@@ -117,6 +146,25 @@ export function registerHooks() {
   });
 
 
+  Hooks.on("getSceneControlButtons", (controls) => {
+    if (!controls?.tokens?.tools) return;
+    const tools = controls.tokens.tools;
+    const maxOrder = Object.values(tools).reduce((max, tool) => {
+      const order = Number(tool?.order);
+      return Number.isFinite(order) ? Math.max(max, order) : max;
+    }, 0);
+    tools.cassetteDeck = {
+      name: "cassetteDeck",
+      title: "Кассетный проигрыватель",
+      order: maxOrder + 1,
+      icon: "fa-solid fa-radio",
+      button: true,
+      visible: canOpenWidget(game.user),
+      onChange: () => {
+        void toggleWidget();
+      }
+    };
+  });
   Hooks.on(HOOKS.layoutOverrideChanged, () => rerenderIfRendered(getWidget()));
   Hooks.on(HOOKS.syncPulseIntervalChanged, () => SyncService.restartPulseTimer());
   Hooks.on("userConnected", () => SyncService.refreshAuthority({ reason: "user-connected" }));
@@ -126,7 +174,6 @@ export function registerHooks() {
     SyncService.refreshAuthority({ reason: "user-activity" });
     if ("role" in changes) {
       Hooks.callAll(HOOKS.permissionsChanged);
-      ui.controls?.render?.({ reset: true });
       getLibraryApp()?.handleExternalLibraryChange?.();
     }
   });

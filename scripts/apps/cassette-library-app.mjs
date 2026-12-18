@@ -5,11 +5,13 @@ import { getEffectPresetChoices } from "../services/effects-service.mjs";
 import { CASSETTE_ACCESS_MODES, createEmptyTrack, normalizeCassetteLabel } from "../models/cassette.mjs";
 import { isSafeAudioPath } from "../models/validators.mjs";
 import { clampNumber } from "../core/utils.mjs";
+import { LibraryPreviewController } from "../services/audio/library-preview-controller.mjs";
 import { openPermissionsApp } from "./permissions-app.mjs";
 import {
   createCassette,
   deleteCassette,
   duplicateCassette,
+  getLastWrittenLibraryRevision,
   importLibrary,
   previewLibraryImport,
   moveCassette,
@@ -47,28 +49,56 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
 
   #selectedCassetteId = null;
   #dirty = false;
-  #loadedRevision = null;
+  #draft = null;
+  #draftBaseRevision = null;
+  #lastSelfSavedRevision = null;
+  #selfSaveInFlight = false;
+  #conflictRevision = null;
   #closingApproved = false;
   #externalRevisionPending = false;
   #importInput = null;
   #rawSizeRevision = null;
   #rawSizeValue = 0;
+  #previewController;
+
+  constructor(options = {}) {
+    super(options);
+    this.#previewController = new LibraryPreviewController({
+      createHandle: options?.createPreviewHandle ?? null,
+      onStateChange: () => this.#syncPreviewButtons()
+    });
+  }
+
+  refreshPreviewVolume() {
+    return this.#previewController.refreshPersonalVolume();
+  }
+
+  getPreviewState() {
+    return this.#previewController.getState();
+  }
 
   async _prepareContext(options) {
     const context = await super._prepareContext(options);
     const library = readLibrary();
     const cassettes = library.cassettes ?? [];
-    if (this.#loadedRevision === null || !this.#dirty) this.#loadedRevision = library.revision;
-
-    if (!this.#selectedCassetteId && cassettes.length > 0) this.#selectedCassetteId = cassettes[0].id;
-    if (this.#selectedCassetteId && !cassettes.some((cassette) => cassette.id === this.#selectedCassetteId)) {
-      this.#selectedCassetteId = cassettes[0]?.id ?? null;
+    let selected = null;
+    if (this.#dirty && this.#draft) {
+      this.#selectedCassetteId = this.#draft.id;
+      selected = this.#draft;
+    } else {
+      this.#draft = null;
+      this.#draftBaseRevision = library.revision;
+      if (!this.#selectedCassetteId && cassettes.length > 0) this.#selectedCassetteId = cassettes[0].id;
+      if (this.#selectedCassetteId && !cassettes.some((cassette) => cassette.id === this.#selectedCassetteId)) {
+        this.#selectedCassetteId = cassettes[0]?.id ?? null;
+      }
+      selected = this.#selectedCassetteId
+        ? cassettes.find((cassette) => cassette.id === this.#selectedCassetteId) ?? null
+        : null;
     }
-
-    const selected = this.#selectedCassetteId
-      ? cassettes.find((cassette) => cassette.id === this.#selectedCassetteId) ?? null
-      : null;
     const decoratedSelected = selected ? this.#decorateCassette(selected) : null;
+    const accessMode = decoratedSelected?.access?.mode ?? "unlocked";
+    const hasConflict = Boolean(this.#dirty && this.#conflictRevision !== null && this.#conflictRevision !== this.#draftBaseRevision);
     if (this.#rawSizeRevision !== library.revision) {
       this.#rawSizeRevision = library.revision;
       this.#rawSizeValue = JSON.stringify(library).length;
@@ -94,6 +124,10 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
       labelFontChoices: this.#getLabelFontChoices(decoratedSelected?.label?.font ?? ""),
       accessModes: this.#getAccessModes(decoratedSelected?.access?.mode ?? "unlocked"),
       libraryRawSize: this.#rawSizeValue,
+      hasConflict,
+      conflictRevision: this.#conflictRevision,
+      showAccessUsers: accessMode === "users",
+      showAccessRoles: accessMode === "roles",
       accessUsers: this.#getAccessUsers(decoratedSelected),
       accessRoles: this.#getAccessRoles(decoratedSelected)
     };
@@ -103,32 +137,133 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
     await super._onRender(context, options);
 
     this.element.removeEventListener("click", this.#onActionClick);
-    this.element.removeEventListener("input", this.#markDirty);
-    this.element.removeEventListener("change", this.#markDirty);
+    this.element.removeEventListener("input", this.#onFormInput);
+    this.element.removeEventListener("change", this.#onFormChange);
     this.element.addEventListener("click", this.#onActionClick);
-    this.element.addEventListener("input", this.#markDirty);
-    this.element.addEventListener("change", this.#markDirty);
+    this.element.addEventListener("input", this.#onFormInput);
+    this.element.addEventListener("change", this.#onFormChange);
 
     this.#importInput?.removeEventListener?.("change", this.#onImportFileSelected);
     this.#importInput = this.element.querySelector("[data-cd-import-input]");
     this.#importInput?.addEventListener("change", this.#onImportFileSelected);
+    this.#updateAccessSectionVisibility();
+    this.#syncPreviewButtons();
     if (!this.#dirty) this.#externalRevisionPending = false;
   }
 
-  handleExternalLibraryChange() {
+  handleExternalLibraryChange(incomingLibrary = null) {
     if (!this.rendered) return;
-    if (this.#dirty) {
-      this.#externalRevisionPending = true;
+    const currentRevision = Number(incomingLibrary?.revision ?? readLibrary().revision ?? 0) || 0;
+    if (this.#selfSaveInFlight) {
+      this.#lastSelfSavedRevision = Math.max(Number(this.#lastSelfSavedRevision ?? 0), currentRevision);
       return;
     }
-    this.#loadedRevision = null;
+    if (this.#lastSelfSavedRevision !== null && currentRevision === this.#lastSelfSavedRevision) {
+      return;
+    }
+    if (this.#dirty) {
+      if (this.#draftBaseRevision !== null && currentRevision !== this.#draftBaseRevision) {
+        this.#conflictRevision = currentRevision;
+        this.#externalRevisionPending = true;
+        void this.render({ force: true });
+      }
+      return;
+    }
+    this.#draft = null;
+    this.#conflictRevision = null;
+    this.#externalRevisionPending = false;
+    this.#draftBaseRevision = currentRevision;
+    const preview = this.#previewController.getState();
+    if (preview) {
+      const cassette = getCassetteById(preview.cassetteId);
+      const track = cassette?.tracks?.find?.((item) => item.id === preview.trackId) ?? null;
+      if (!cassette || !track || String(track.path || "").trim() !== preview.path) {
+        this.#previewController.stop();
+      }
+    }
     void this.render({ force: true });
   }
 
-  #markDirty = (event) => {
-    if (event?.target?.matches?.("[data-cd-import-input]")) return;
-    if (event?.target?.closest?.("[data-cd-library-form]")) this.#dirty = true;
+  #syncDraftFromEvent(event) {
+    const target = event?.target;
+    if (target?.matches?.("[data-cd-import-input]")) return null;
+    if (!target?.closest?.("[data-cd-library-form]")) return null;
+    if (this.#draftBaseRevision === null) this.#draftBaseRevision = readLibrary().revision;
+    this.#dirty = true;
+    this.#draft = this.#collectCassetteFromForm();
+    return target;
+  }
+
+  #onFormInput = (event) => {
+    const target = this.#syncDraftFromEvent(event);
+    if (!target) return;
+    if (target.name === "effectPreset" || target.name === "effectIntensity") {
+      void this.#previewController.updateEffects(this.#draft?.effects ?? {});
+    }
+    if (target.matches?.("[data-track-field='path']")) {
+      const row = target.closest?.("[data-track-row]");
+      this.#previewController.stopIfTrackOrPathChanged({
+        cassetteId: this.#selectedCassetteId,
+        trackId: row?.dataset?.trackId ?? null,
+        path: target.value
+      });
+    }
   };
+
+  #onFormChange = (event) => {
+    const target = this.#syncDraftFromEvent(event);
+    if (!target) return;
+    if (target.name === "accessMode") this.#updateAccessSectionVisibility();
+    if (target.name === "effectPreset" || target.name === "effectIntensity") {
+      void this.#previewController.updateEffects(this.#draft?.effects ?? {});
+    }
+    if (target.matches?.("[data-track-field='path']")) {
+      const row = target.closest?.("[data-track-row]");
+      this.#previewController.stopIfTrackOrPathChanged({
+        cassetteId: this.#selectedCassetteId,
+        trackId: row?.dataset?.trackId ?? null,
+        path: target.value
+      });
+    }
+  };
+
+  #updateAccessSectionVisibility() {
+    const form = this.element?.querySelector?.("[data-cd-library-form]");
+    if (!form) return;
+    const modeSelect = form.querySelector?.("[name='accessMode']");
+    const mode = String(modeSelect?.value || this.#draft?.access?.mode || "unlocked");
+    const usersSection = form.querySelector?.("[data-cd-access-section='users']");
+    const rolesSection = form.querySelector?.("[data-cd-access-section='roles']");
+    if (usersSection) usersSection.hidden = mode !== "users";
+    if (rolesSection) rolesSection.hidden = mode !== "roles";
+  }
+
+  #syncPreviewButtons() {
+    if (!this.element) return;
+    for (const row of this.element.querySelectorAll?.("[data-track-row]") ?? []) {
+      const button = row.querySelector?.("[data-action='preview-track']");
+      if (!button) continue;
+      const active = this.#previewController.isPreviewingTrack(this.#selectedCassetteId, row.dataset?.trackId);
+      button.classList?.toggle("is-previewing", active);
+      const icon = button.querySelector?.("i");
+      if (icon) {
+        icon.classList?.toggle("fa-stop", active);
+        icon.classList?.toggle("fa-headphones", !active);
+      }
+    }
+  }
+
+  async #runLibraryWrite(fn) {
+    this.#selfSaveInFlight = true;
+    try {
+      const result = await fn();
+      const written = Number(getLastWrittenLibraryRevision() ?? readLibrary().revision ?? 0);
+      if (Number.isFinite(written)) this.#lastSelfSavedRevision = written;
+      return result;
+    } finally {
+      this.#selfSaveInFlight = false;
+    }
+  }
 
   #onActionClick = async (event) => {
     const button = event.target?.closest?.("[data-action]");
@@ -171,6 +306,12 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
           return openPermissionsApp();
         case "browse-audio":
           return this.#browseTrackAudio(button.closest("[data-track-row]"));
+        case "preview-track":
+          return this.#previewTrack(button.closest("[data-track-row]"));
+        case "conflict-reload":
+          return this.#reloadAfterConflict();
+        case "conflict-keep-draft":
+          return this.#keepDraftAfterConflict();
         default:
           logger.warn(`Unknown library action: ${action}`);
       }
@@ -180,13 +321,34 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
     }
   };
 
+  async #reloadAfterConflict() {
+    this.#previewController.stop();
+    this.#dirty = false;
+    this.#draft = null;
+    this.#conflictRevision = null;
+    this.#externalRevisionPending = false;
+    this.#draftBaseRevision = readLibrary().revision;
+    await this.render({ force: true });
+  }
+
+  async #keepDraftAfterConflict() {
+    this.#conflictRevision = null;
+    this.#externalRevisionPending = false;
+    this.#draftBaseRevision = readLibrary().revision;
+    this.#dirty = true;
+    await this.render({ force: true });
+  }
+
   async #createCassette() {
     if (!game.user.isGM) return ui.notifications.warn("Cassette Deck: библиотеку может менять только GM.");
     if (!await this.#confirmDiscard("созданием новой кассеты")) return;
-    const cassette = await createCassette();
+    this.#previewController.stop();
+    const cassette = await this.#runLibraryWrite(() => createCassette({ expectedRevision: this.#draftBaseRevision }));
     this.#selectedCassetteId = cassette.id;
     this.#dirty = false;
-    this.#loadedRevision = readLibrary().revision;
+    this.#draft = null;
+    this.#conflictRevision = null;
+    this.#draftBaseRevision = readLibrary().revision;
     ui.notifications.info("Cassette Deck: кассета создана.");
     await this.render({ force: true });
   }
@@ -194,18 +356,39 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
   async #selectCassette(cassetteId) {
     if (cassetteId === this.#selectedCassetteId) return;
     if (!await this.#confirmDiscard("переходом к другой кассете")) return;
+    this.#previewController.stop();
     this.#selectedCassetteId = cassetteId || null;
     this.#dirty = false;
+    this.#draft = null;
+    this.#conflictRevision = null;
+    this.#draftBaseRevision = readLibrary().revision;
     await this.render({ force: true });
   }
 
   async #saveCassette() {
     if (!game.user.isGM) return ui.notifications.warn("Cassette Deck: библиотеку может менять только GM.");
     const cassette = this.#collectCassetteFromForm();
-    const saved = await saveCassette(cassette, { expectedRevision: this.#loadedRevision });
+    this.#draft = cassette;
+    let saved;
+    try {
+      saved = await this.#runLibraryWrite(() => saveCassette(cassette, { expectedRevision: this.#draftBaseRevision }));
+    } catch (error) {
+      if (error?.code === "LIBRARY_CONFLICT") {
+        this.#dirty = true;
+        this.#conflictRevision = readLibrary().revision;
+        this.#externalRevisionPending = true;
+        ui.notifications.error(`Cassette Deck: ${error?.message ?? "конфликт ревизии библиотеки"}`);
+        await this.render({ force: true });
+        return;
+      }
+      throw error;
+    }
     this.#selectedCassetteId = saved.id;
     this.#dirty = false;
-    this.#loadedRevision = readLibrary().revision;
+    this.#draft = null;
+    this.#conflictRevision = null;
+    this.#externalRevisionPending = false;
+    this.#draftBaseRevision = readLibrary().revision;
     ui.notifications.info("Cassette Deck: кассета сохранена.");
     await this.render({ force: true });
   }
@@ -228,25 +411,43 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
 
     if (!confirmed) return;
 
-    await deleteCassette(cassette.id, { expectedRevision: this.#loadedRevision });
+    this.#previewController.stop();
+    await this.#runLibraryWrite(() => deleteCassette(cassette.id, { expectedRevision: this.#draftBaseRevision }));
     this.#selectedCassetteId = null;
     this.#dirty = false;
-    this.#loadedRevision = readLibrary().revision;
+    this.#draft = null;
+    this.#conflictRevision = null;
+    this.#draftBaseRevision = readLibrary().revision;
     ui.notifications.info("Cassette Deck: кассета удалена.");
     await this.render({ force: true });
   }
-
-
 
   async #duplicateCassette() {
     if (!game.user.isGM) return ui.notifications.warn("Cassette Deck: библиотеку может менять только GM.");
     if (!this.#selectedCassetteId) return;
 
     const source = this.#collectCassetteFromForm();
-    const copy = await duplicateCassette(source);
+    this.#draft = source;
+    let copy;
+    try {
+      copy = await this.#runLibraryWrite(() => duplicateCassette(source, { expectedRevision: this.#draftBaseRevision }));
+    } catch (error) {
+      if (error?.code === "LIBRARY_CONFLICT") {
+        this.#dirty = true;
+        this.#conflictRevision = readLibrary().revision;
+        this.#externalRevisionPending = true;
+        ui.notifications.error(`Cassette Deck: ${error?.message ?? "конфликт ревизии библиотеки"}`);
+        await this.render({ force: true });
+        return;
+      }
+      throw error;
+    }
+    this.#previewController.stop();
     this.#selectedCassetteId = copy.id;
     this.#dirty = false;
-    this.#loadedRevision = readLibrary().revision;
+    this.#draft = null;
+    this.#conflictRevision = null;
+    this.#draftBaseRevision = readLibrary().revision;
     ui.notifications.info("Cassette Deck: кассета продублирована.");
     await this.render({ force: true });
   }
@@ -254,19 +455,27 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
   async #moveCassette(direction) {
     if (!game.user.isGM) return ui.notifications.warn("Cassette Deck: библиотеку может менять только GM.");
     if (!this.#selectedCassetteId) return;
+    if (!await this.#confirmDiscard("перестановкой кассет")) return;
 
-    const moved = await moveCassette(this.#selectedCassetteId, direction);
+    this.#previewController.stop();
+    const moved = await this.#runLibraryWrite(() => moveCassette(this.#selectedCassetteId, direction, { expectedRevision: this.#draftBaseRevision }));
     if (moved?.id) this.#selectedCassetteId = moved.id;
     this.#dirty = false;
-    this.#loadedRevision = readLibrary().revision;
+    this.#draft = null;
+    this.#conflictRevision = null;
+    this.#draftBaseRevision = readLibrary().revision;
     await this.render({ force: true });
   }
 
   async #normalizeSort() {
     if (!game.user.isGM) return ui.notifications.warn("Cassette Deck: библиотеку может менять только GM.");
-    await normalizeLibrarySort();
+    if (!await this.#confirmDiscard("нормализацией сортировки")) return;
+    this.#previewController.stop();
+    await this.#runLibraryWrite(() => normalizeLibrarySort({ expectedRevision: this.#draftBaseRevision }));
     this.#dirty = false;
-    this.#loadedRevision = readLibrary().revision;
+    this.#draft = null;
+    this.#conflictRevision = null;
+    this.#draftBaseRevision = readLibrary().revision;
     ui.notifications.info("Cassette Deck: порядок кассет нормализован.");
     await this.render({ force: true });
   }
@@ -306,10 +515,13 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
       const backupName = `cassette-deck-library-backup-${backupAt.replace(/[:.]/g, "-")}.json`;
       saveJsonFile({ module: MODULE_ID, backupAt, library: preview.current }, backupName);
 
-      const result = await importLibrary(data);
+      this.#previewController.stop();
+      const result = await this.#runLibraryWrite(() => importLibrary(data, { expectedRevision: this.#draftBaseRevision }));
       this.#selectedCassetteId = result.library.cassettes[0]?.id ?? null;
       this.#dirty = false;
-      this.#loadedRevision = result.library.revision;
+      this.#draft = null;
+      this.#conflictRevision = null;
+      this.#draftBaseRevision = result.library.revision;
       ui.notifications.info("Cassette Deck: библиотека импортирована; резервная копия сохранена.");
       await this.render({ force: true });
     } catch (error) {
@@ -336,30 +548,30 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
 
   async #addTrack() {
     if (!this.#selectedCassetteId) return;
+    if (this.#draftBaseRevision === null) this.#draftBaseRevision = readLibrary().revision;
     const cassette = this.#collectCassetteFromForm();
     cassette.tracks.push(createEmptyTrack());
-    const saved = await saveCassette(cassette, { expectedRevision: this.#loadedRevision });
-    this.#selectedCassetteId = saved.id;
-    this.#dirty = false;
-    this.#loadedRevision = readLibrary().revision;
+    this.#draft = cassette;
+    this.#dirty = true;
     await this.render({ force: true });
   }
 
   async #removeTrack(trackId) {
     if (!this.#selectedCassetteId || !trackId) return;
+    if (this.#draftBaseRevision === null) this.#draftBaseRevision = readLibrary().revision;
+    if (this.#previewController.isPreviewingTrack(this.#selectedCassetteId, trackId)) {
+      this.#previewController.stop();
+    }
     const cassette = this.#collectCassetteFromForm();
     cassette.tracks = cassette.tracks.filter((track) => track.id !== trackId);
-    const saved = await saveCassette(cassette, { expectedRevision: this.#loadedRevision });
-    this.#selectedCassetteId = saved.id;
-    this.#dirty = false;
-    this.#loadedRevision = readLibrary().revision;
+    this.#draft = cassette;
+    this.#dirty = true;
     await this.render({ force: true });
   }
 
-
-
   async #moveTrack(trackId, direction) {
     if (!this.#selectedCassetteId || !trackId) return;
+    if (this.#draftBaseRevision === null) this.#draftBaseRevision = readLibrary().revision;
     const cassette = this.#collectCassetteFromForm();
     const index = cassette.tracks.findIndex((track) => track.id === trackId);
     if (index < 0) return;
@@ -369,18 +581,31 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
 
     const [track] = cassette.tracks.splice(index, 1);
     cassette.tracks.splice(targetIndex, 0, track);
-    const saved = await saveCassette(cassette, { expectedRevision: this.#loadedRevision });
-    this.#selectedCassetteId = saved.id;
-    this.#dirty = false;
-    this.#loadedRevision = readLibrary().revision;
+    this.#draft = cassette;
+    this.#dirty = true;
     await this.render({ force: true });
+  }
+
+  async #previewTrack(row) {
+    if (!row || !this.#selectedCassetteId) return;
+    const trackId = row.dataset?.trackId ?? null;
+    const path = row.querySelector?.("[data-track-field='path']")?.value?.trim() || "";
+    const form = this.element?.querySelector?.("[data-cd-library-form]");
+    const preset = form?.querySelector?.("[name='effectPreset']")?.value ?? this.#draft?.effects?.preset ?? "clean";
+    const intensity = clampNumber(form?.querySelector?.("[name='effectIntensity']")?.value ?? this.#draft?.effects?.intensity, 0, 5, 1);
+    await this.#previewController.toggleTrack({
+      cassetteId: this.#selectedCassetteId,
+      trackId,
+      path,
+      effects: { preset, intensity }
+    });
   }
 
   #collectCassetteFromForm() {
     const form = this.element.querySelector("[data-cd-library-form]");
     if (!form) throw new Error("Library form is not rendered.");
 
-    const current = getCassetteById(this.#selectedCassetteId) ?? {};
+    const current = (this.#dirty && this.#draft?.id === this.#selectedCassetteId ? this.#draft : getCassetteById(this.#selectedCassetteId)) ?? {};
     const formData = new FormData(form);
 
     const cassette = foundry.utils.deepClone(current);
@@ -480,7 +705,11 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
         no: { label: "Остаться" }
       })
       : globalThis.confirm(message);
-    if (confirmed) this.#dirty = false;
+    if (confirmed) {
+      this.#dirty = false;
+      this.#draft = null;
+      this.#conflictRevision = null;
+    }
     return Boolean(confirmed);
   }
 
@@ -492,9 +721,10 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
   }
 
   async _preClose(options) {
+    this.#previewController.stop();
     this.element?.removeEventListener?.("click", this.#onActionClick);
-    this.element?.removeEventListener?.("input", this.#markDirty);
-    this.element?.removeEventListener?.("change", this.#markDirty);
+    this.element?.removeEventListener?.("input", this.#onFormInput);
+    this.element?.removeEventListener?.("change", this.#onFormChange);
     this.#importInput?.removeEventListener?.("change", this.#onImportFileSelected);
     this.#importInput = null;
     if (libraryAppInstance === this) libraryAppInstance = null;
@@ -527,6 +757,7 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
     clone.label = normalizeCassetteLabel(clone.label ?? {});
     clone.tracks = (clone.tracks ?? []).map((track) => ({
       ...track,
+      isPreviewing: this.#previewController.isPreviewingTrack(clone.id, track.id),
       pathIsInvalid: Boolean(track.path) && !isSafeAudioPath(track.path, { allowRemote: false }),
       tagText: Array.isArray(track.tags) ? track.tags.join(", ") : String(track.tags || "")
     }));
@@ -541,12 +772,18 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
     const picker = foundry.applications?.apps?.FilePicker;
     const FilePickerClass = picker?.implementation ?? picker ?? globalThis.FilePicker;
     if (!FilePickerClass) return ui.notifications.warn("Cassette Deck: FilePicker недоступен.");
+    const expectedCassetteId = this.#selectedCassetteId;
+    const expectedTrackId = row.dataset?.trackId ?? null;
     new FilePickerClass({
       type: "audio",
       current: input.value || "",
       callback: (path) => {
-        input.value = path;
-        input.dispatchEvent(new Event("change", { bubbles: true }));
+        if (!this.rendered || this.#selectedCassetteId !== expectedCassetteId || !expectedTrackId) return;
+        const liveRow = Array.from(this.element?.querySelectorAll?.("[data-track-row]") ?? []).find((node) => node.dataset?.trackId === expectedTrackId);
+        const liveInput = liveRow?.querySelector?.("[data-track-field='path']");
+        if (!liveInput) return;
+        liveInput.value = path;
+        liveInput.dispatchEvent(new Event("change", { bubbles: true }));
       }
     }).render(picker ? { force: true } : true);
   }

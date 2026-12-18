@@ -45,6 +45,20 @@
 
     <main class="cd-library__editor">
       {{#if selected}}
+        {{#if hasConflict}}
+          <div class="cd-conflict-banner" role="alert" data-cd-conflict-banner>
+            <span>Библиотека была изменена в другом окне (ревизия {{conflictRevision}}). Несохранённый черновик сохранён.</span>
+            <div class="cd-conflict-banner__actions">
+              <button type="button" class="cd-text-button" data-action="conflict-reload">
+                <i class="fa-solid fa-rotate-right"></i> Перезагрузить
+              </button>
+              <button type="button" class="cd-text-button cd-text-button--warning" data-action="conflict-keep-draft">
+                <i class="fa-solid fa-pen"></i> Оставить черновик
+              </button>
+            </div>
+          </div>
+        {{/if}}
+
         <form data-cd-library-form>
           <input type="hidden" name="id" value="{{selected.id}}">
 
@@ -122,7 +136,7 @@
               <small>0 чисто · 1 умеренно · 3 сильно · 5 почти нечитаемо</small>
             </label>
 
-            <section class="cd-field cd-field--full cd-access-users">
+            <section class="cd-field cd-field--full cd-access-users" data-cd-access-section="users" {{#unless showAccessUsers}}hidden{{/unless}}>
               <span>Конкретные игроки</span>
               <p>Список используется, когда доступ кассеты выставлен как «Конкретные игроки».</p>
               {{#if accessUsers.length}}
@@ -141,7 +155,7 @@
 
 
 
-            <section class="cd-field cd-field--full cd-access-users">
+            <section class="cd-field cd-field--full cd-access-users" data-cd-access-section="roles" {{#unless showAccessRoles}}hidden{{/unless}}>
               <span>Роли</span>
               <p>Список используется, когда доступ кассеты выставлен как «По ролям».</p>
               {{#if accessRoles.length}}
@@ -185,6 +199,9 @@
                         <input type="text" data-track-field="title" value="{{title}}" autocomplete="off">
                       </label>
                       <div class="cd-track-row__actions">
+                        <button type="button" class="cd-icon-button {{#if isPreviewing}}is-previewing{{/if}}" data-action="preview-track" title="Локальная предпрослушка" aria-label="Предпрослушка дорожки">
+                          <i class="fa-solid {{#if isPreviewing}}fa-stop{{else}}fa-headphones{{/if}}"></i>
+                        </button>
                         <button type="button" class="cd-icon-button" data-action="move-track-up" title="Поднять дорожку">
                           <i class="fa-solid fa-arrow-up"></i>
                         </button>

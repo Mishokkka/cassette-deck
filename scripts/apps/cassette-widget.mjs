@@ -1,5 +1,5 @@
 import { SETTINGS, TEMPLATES } from "../core/constants.mjs";
-import { canOpenWidget } from "../core/permissions.mjs";
+import { canOpenWidget, canUseControl } from "../core/permissions.mjs";
 import { CassetteSocket } from "../core/socket.mjs";
 import { getDeckState, getSetting, getWidgetState, setSetting, updateWidgetState } from "../core/settings.mjs";
 import { clampOffset, estimateOffset, normalizeTrackPath } from "../models/deck-state.mjs";
@@ -25,7 +25,7 @@ import {
   fixedTimeLabel,
   preloadSummaryLabel
 } from "./widget/widget-state.mjs";
-import { buildWidgetContext, cassetteLabelFontValue, cassetteLabelText, resolveReelSpin } from "./widget/widget-context.mjs";
+import { buildWidgetContext, cassetteLabelFontValue, cassetteLabelText, formatTrackCounter, resolveDrawerPlacement, resolveOpenButtonState, resolveReelSpin } from "./widget/widget-context.mjs";
 
 const { ApplicationV2, HandlebarsApplicationMixin } = foundry.applications.api;
 
@@ -60,6 +60,8 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
   #interactionEnded = () => {
     if (this.#closing || this.#interacting()) return;
     if (this.#pendingClamp) this.#clampViewport();
+    this.#updateDrawerPlacement();
+    this.#updateTranscriptMaxHeight();
     if (this.#pendingRender) this.requestRender({ delay: 0 });
   };
   #clampViewport() {
@@ -68,6 +70,8 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     if (this.#pendingClamp) return;
     this.#resizeController.applySavedSize();
     this.#dragController.clampToViewport();
+    this.#updateDrawerPlacement();
+    this.#updateTranscriptMaxHeight();
   }
   #onResize = () => {
     window.clearTimeout(this.#resizeTimer);
@@ -84,12 +88,18 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
   #timeSlotRefs = null;
   #lastTimeLabels = { current: null, duration: null };
   #currentSelectedTrack = null;
+  #transcriptOpen = false;
+  #transcriptTrackKey = null;
+  #lastTickerMeasureKey = null;
   #boundVisibilityChange = () => {
     if (document.visibilityState === "hidden") this.#stopProgressTimer();
     else this.#startProgressTimer();
   };
   #boundFontsLoaded = () => {
-    if (!this.#closing && this.rendered) this.#fitCassetteTitle();
+    if (!this.#closing && this.rendered) {
+      this.#fitCassetteTitle();
+      this.#updateTickerOverflow();
+    }
   };
   #resizeController = new WidgetResizeController({
     canStart: this.#canStartInteraction,
@@ -146,6 +156,7 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
       openLid: () => this.#openLid(),
       closeLid: () => this.#closeLid(),
       selectCassette: (cassetteId) => this.#selectCassette(cassetteId),
+      toggleTranscript: () => this.#toggleTranscript(),
       transport: (action, options = {}) => this.#transport(action, options),
       pulseMomentary: (id, duration) => this.#pulseMomentaryButton(id, duration)
     }
@@ -294,7 +305,10 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     window.addEventListener("resize", this.#onResize);
     const root = this.element;
     document.fonts?.ready?.then?.(() => {
-      if (!this.#closing && this.rendered && root === this.element) this.#fitCassetteTitle();
+      if (!this.#closing && this.rendered && root === this.element) {
+        this.#fitCassetteTitle();
+        this.#updateTickerOverflow();
+      }
     });
     document.fonts?.removeEventListener?.("loadingdone", this.#boundFontsLoaded);
     document.fonts?.addEventListener?.("loadingdone", this.#boundFontsLoaded);
@@ -309,6 +323,7 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     document.removeEventListener("visibilitychange", this.#boundVisibilityChange);
     document.addEventListener("visibilitychange", this.#boundVisibilityChange);
 
+    this.#lastTickerMeasureKey = null;
     this.#cacheProgressDom();
     this.#syncDomFromState();
     this.#ensureDurationPreload();
@@ -350,6 +365,9 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     this.#detachScaleObserver();
     this.#timeSlotRefs = null;
     this.#currentSelectedTrack = null;
+    this.#transcriptOpen = false;
+    this.#transcriptTrackKey = null;
+    this.#lastTickerMeasureKey = null;
     for (const timer of this.#momentaryTimers) window.clearTimeout(timer);
     this.#momentaryTimers.clear();
     this.#momentaryPressed.clear();
@@ -388,6 +406,9 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
         shell.style.setProperty("--cd-player-scale", scale.toFixed(4));
       }
       this.#fitCassetteTitle();
+      this.#updateTickerOverflow();
+      this.#updateDrawerPlacement();
+      this.#updateTranscriptMaxHeight();
     };
     if (typeof window.requestAnimationFrame === "function") this.#scaleRaf = window.requestAnimationFrame(run);
     else run();
@@ -474,6 +495,79 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
       size = Math.max(4, size - Math.min(12, estimatedDecrease));
       label.style.fontSize = `${size.toFixed(2)}px`;
     }
+  }
+
+  #toggleTranscript() {
+    if (this.#closing || !this.rendered) return;
+    const state = this.#effectiveDeckState();
+    const cassette = state.cassetteId ? getCassetteById(state.cassetteId) : null;
+    const track = cassette?.tracks?.find?.(entry => entry.id === state.trackId) ?? null;
+    const canView = Boolean(cassette && (game.user?.isGM || isCassetteVisibleToUser(cassette, game.user)));
+    const hasTranscript = canView && Boolean(String(track?.transcript ?? "").trim());
+    if (!hasTranscript) {
+      this.#transcriptOpen = false;
+    } else {
+      this.#transcriptOpen = !this.#transcriptOpen;
+    }
+    this.#syncDomFromState();
+  }
+
+  #updateDrawerPlacement(drawer = this.element?.querySelector?.(".cd-library-drawer")) {
+    if (!drawer || !this.element) return;
+    const rect = this.element.getBoundingClientRect?.();
+    if (!rect) return;
+    const placement = resolveDrawerPlacement(rect, window.innerWidth || 1440);
+    drawer.classList.toggle("is-drawer-right", placement.side === "right");
+    drawer.classList.toggle("is-drawer-inset", placement.inset);
+    drawer.style?.setProperty?.("--cd-drawer-max-width", `${placement.maxWidth}px`);
+  }
+
+  #updateTickerOverflow({ force = false } = {}) {
+    const root = this.element;
+    const viewport = root?.querySelector?.("[data-cd-ticker-viewport]");
+    const ticker = root?.querySelector?.("[data-cd-ticker]");
+    if (!viewport || !ticker) return;
+    const rect = viewport.getBoundingClientRect?.();
+    const viewportWidth = Math.max(0, Math.round(Number(rect?.width ?? 0) || 0));
+    if (viewportWidth <= 0) return;
+    const style = typeof getComputedStyle === "function" ? getComputedStyle(ticker) : null;
+    const font = style?.font || `${style?.fontWeight || "600"} ${style?.fontSize || "12px"} ${style?.fontFamily || "sans-serif"}`;
+    const text = String(ticker.textContent ?? "");
+    const measureKey = `${viewportWidth}|${font}|${text}`;
+    if (!force && measureKey === this.#lastTickerMeasureKey) return;
+    this.#lastTickerMeasureKey = measureKey;
+    const canvas = this.#titleMeasureCanvas ??= document.createElement?.("canvas");
+    const context = canvas?.getContext?.("2d");
+    let textWidth = 0;
+    if (context) {
+      context.font = font;
+      textWidth = Number(context.measureText(text)?.width ?? 0) || 0;
+    } else {
+      textWidth = Number(ticker.scrollWidth ?? ticker.getBoundingClientRect?.()?.width ?? 0) || 0;
+    }
+    const overflow = Math.ceil(textWidth - viewportWidth);
+    if (overflow > 2 && text) {
+      const durationSec = Math.max(5, Math.min(28, 3.5 + (overflow / 36)));
+      ticker.style?.setProperty?.("--cd-ticker-shift", `-${overflow + 12}px`);
+      ticker.style?.setProperty?.("--cd-ticker-duration", `${durationSec.toFixed(2)}s`);
+      ticker.classList.add("is-scrolling");
+    } else {
+      ticker.classList.remove("is-scrolling");
+      ticker.style?.removeProperty?.("--cd-ticker-shift");
+      ticker.style?.removeProperty?.("--cd-ticker-duration");
+    }
+  }
+
+  #updateTranscriptMaxHeight() {
+    const root = this.element;
+    const transcript = root?.querySelector?.("[data-cd-transcript]");
+    if (!transcript || transcript.hidden) return;
+    const anchor = root.querySelector?.(".cd-retro-bar") ?? root;
+    const rect = anchor?.getBoundingClientRect?.();
+    const bottom = Number(rect?.bottom ?? 0);
+    const viewportHeight = Number(window.innerHeight || 900) || 900;
+    const available = Math.max(96, Math.floor(viewportHeight - bottom - 16));
+    transcript.style.maxHeight = `${available}px`;
   }
 
   async #toggleLibrary() {
@@ -655,11 +749,23 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     for (const id of Object.keys(BUTTON_ASSETS)) {
       this.#setButtonPressedDom(id, this.#isMomentaryPressed(id) || this.#isPersistentButtonPressed(id, state));
     }
+    const openButton = root.querySelector('[data-button-id="open"]');
+    if (openButton) {
+      const canBrowseUnlocked = Boolean(game.user?.isGM || canUseControl("browseUnlocked", game.user));
+      const canCloseLid = Boolean(game.user?.isGM || canOpenWidget(game.user));
+      const openState = resolveOpenButtonState({ lidOpen: Boolean(state.lidOpen), canBrowseUnlocked, canCloseLid });
+      openButton.dataset.action = openState.action;
+      openButton.title = openState.allowed ? openState.title : `${openState.title} · Нет доступа к этой кнопке`;
+      openButton.disabled = !openState.allowed;
+      openButton.classList?.toggle("is-disabled", !openState.allowed);
+      if (openState.allowed) openButton.removeAttribute?.("aria-disabled");
+      else openButton.setAttribute?.("aria-disabled", "true");
+    }
     const drawer = root.querySelector(".cd-library-drawer");
     const open = Boolean(widget.browserOpen);
     if (drawer) {
       drawer.classList.toggle("is-open", open);
-      drawer.classList.toggle("is-drawer-right", widget.drawerSide === "right");
+      this.#updateDrawerPlacement(drawer);
       drawer.inert = !open;
       for (const row of drawer.querySelectorAll("[data-cassette-id]")) {
         row.classList.toggle("is-selected", row.dataset.cassetteId === cassette?.id);
@@ -672,13 +778,31 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     const widgetRoot = root.matches?.("[data-cd-widget]") ? root : root.querySelector("[data-cd-widget]");
     widgetRoot?.classList.toggle("is-debug", debug);
     root.querySelector('[data-action="toggle-debug-overlay"]')?.classList.toggle("is-active", debug);
+    const counter = root.querySelector("[data-cd-track-counter]");
+    if (counter) counter.textContent = formatTrackCounter(cassette, track);
     const ticker = root.querySelector("[data-cd-ticker]");
-    if (ticker) ticker.textContent = track?.title ?? "";
+    if (ticker) {
+      const nextTicker = track?.title || (cassette ? cassette.title : "Кассета не выбрана");
+      if (ticker.textContent !== nextTicker) ticker.textContent = nextTicker;
+      this.#updateTickerOverflow();
+    }
+    const canViewTranscript = Boolean(cassette && (game.user?.isGM || isCassetteVisibleToUser(cassette, game.user)));
+    const transcriptText = canViewTranscript ? String(track?.transcript ?? "").trim() : "";
+    const hasTranscript = Boolean(transcriptText);
+    const nextTrackKey = `${cassette?.id ?? ""}:${track?.id ?? ""}:${canViewTranscript ? "1" : "0"}`;
+    if (!hasTranscript || nextTrackKey !== this.#transcriptTrackKey) this.#transcriptOpen = false;
+    this.#transcriptTrackKey = nextTrackKey;
+    const transcriptBtn = root.querySelector('[data-action="toggle-transcript"]');
+    if (transcriptBtn) {
+      transcriptBtn.hidden = !hasTranscript;
+      transcriptBtn.classList?.toggle("is-active", hasTranscript && this.#transcriptOpen);
+      transcriptBtn.setAttribute?.("aria-expanded", String(Boolean(hasTranscript && this.#transcriptOpen)));
+    }
     const transcript = root.querySelector("[data-cd-transcript]");
     if (transcript) {
-      const text = cassette && isCassetteVisibleToUser(cassette, game.user) ? track?.transcript?.trim() : "";
-      if (!text || this.#currentSelectedTrack?.id !== track?.id) transcript.hidden = true;
-      transcript.textContent = text || "";
+      transcript.textContent = transcriptText;
+      transcript.hidden = !(hasTranscript && this.#transcriptOpen);
+      if (!transcript.hidden) this.#updateTranscriptMaxHeight();
     }
     const changed = track?.path !== this.#currentSelectedTrack?.path;
     this.#currentSelectedTrack = track;
