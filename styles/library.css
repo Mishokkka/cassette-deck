@@ -4,25 +4,25 @@
 }
 
 .cd-library-app .window-content {
+  display: flex;
+  flex-direction: column;
   padding: 0;
   background: transparent;
   overflow: hidden;
   color: var(--cd-text);
 }
 
-.cd-library-app .window-content > .standard-form {
-  height: 100%;
-}
-
 .cd-library {
   display: grid;
   grid-template-columns: minmax(220px, 280px) minmax(0, 1fr);
+  flex: 1 1 auto;
   height: 100%;
-  min-height: 560px;
+  min-height: 0;
   background: var(--cd-bg);
   color: var(--cd-text);
   font-family: var(--cd-font);
   line-height: 1.25;
+  container-type: inline-size;
 }
 
 .cd-library h2,
@@ -40,14 +40,25 @@
 
 .cd-library__sidebar {
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
-  gap: 10px;
+  grid-template-rows: auto auto minmax(0, 1fr);
+  gap: 8px;
   min-width: 0;
   min-height: 0;
   padding: 12px;
   border-right: 1px solid rgba(220, 190, 120, 0.2);
   background: rgba(0, 0, 0, 0.24);
   overflow: hidden;
+}
+
+.cd-library__search {
+  display: block;
+  min-width: 0;
+}
+
+.cd-library__search input {
+  font-size: 12px;
+  min-height: 28px;
+  padding: 4px 8px;
 }
 
 .cd-library__sidebar-head,
@@ -184,31 +195,7 @@
   gap: 10px;
 }
 
-.cd-check-field {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 32px;
-  align-self: end;
-}
-
-.cd-check-field input[type="checkbox"] {
-  flex: 0 0 auto;
-  width: 16px;
-  height: 16px;
-  margin: 0;
-}
-
-.cd-check-field span {
-  color: var(--cd-text);
-  font-size: 12px;
-  font-weight: 500;
-  letter-spacing: normal;
-  line-height: 1.2;
-  text-transform: none;
-}
-
-.cd-library input,
+.cd-library input:not([type="checkbox"]),
 .cd-library textarea,
 .cd-library select {
   width: 100%;
@@ -249,17 +236,23 @@
   resize: vertical;
 }
 
-.cd-input-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 32px;
-  gap: 6px;
-  min-width: 0;
-}
-
 .cd-track-editor {
   display: grid;
   gap: 10px;
   margin-top: 18px;
+}
+
+.cd-track-duration {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border: 1px solid rgba(220, 190, 120, 0.2);
+  border-radius: 5px;
+  background: rgba(0, 0, 0, 0.28);
+  color: var(--cd-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .cd-track-list {
@@ -309,9 +302,10 @@
   min-height: 280px;
 }
 
-@media (max-width: 760px) {
+@container (max-width: 700px) {
   .cd-library {
     grid-template-columns: 1fr;
+    grid-template-rows: minmax(150px, 34%) minmax(0, 1fr);
   }
 
   .cd-library__sidebar {

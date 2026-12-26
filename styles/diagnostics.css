@@ -4,6 +4,8 @@
 }
 
 .cd-diagnostics-app .window-content {
+  display: flex;
+  flex-direction: column;
   padding: 0;
   background: var(--cd-bg);
   color: var(--cd-text);
@@ -12,14 +14,18 @@
 
 .cd-diagnostics {
   display: grid;
+  align-content: start;
   gap: 12px;
-  min-height: 100%;
+  flex: 1 1 auto;
+  height: 100%;
+  min-height: 0;
   padding: 14px;
   background: var(--cd-bg);
   color: var(--cd-text);
   font-family: var(--cd-font);
   line-height: 1.25;
   overflow: auto;
+  container-type: inline-size;
 }
 
 .cd-diagnostics h2,
@@ -195,7 +201,28 @@
   padding-top: 12px;
 }
 
-@media (max-width: 720px) {
+.cd-diag-copy-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cd-diag-copy-row code {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cd-diag-copy-btn {
+  flex: 0 0 auto;
+  min-height: 20px !important;
+  padding: 0 5px !important;
+  font-size: 10px !important;
+}
+
+@container (max-width: 660px) {
   .cd-diagnostics__header {
     display: grid;
   }

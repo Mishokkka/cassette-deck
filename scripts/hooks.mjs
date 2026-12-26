@@ -8,6 +8,7 @@ import { closeWidget, getWidget, toggleWidget } from "./apps/cassette-widget.mjs
 import { getLibraryApp } from "./apps/cassette-library-app.mjs";
 import { getPermissionsApp } from "./apps/permissions-app.mjs";
 import { getDiagnosticsApp } from "./apps/diagnostics-app.mjs";
+import { getButtonSfxApp } from "./apps/button-sfx-app.mjs";
 import { PreloadService } from "./services/preload-service.mjs";
 import { gmHandleNaturalEnd, gmReconcileDeckStateWithLibrary } from "./services/deck-service.mjs";
 import { invalidateLibraryCache } from "./services/library-service.mjs";
@@ -121,7 +122,14 @@ export function registerHooks() {
       rerenderIfRendered(widget);
     }
     if (ui.controls?.rendered !== false) ui.controls?.render?.({ reset: true });
-    rerenderIfRendered(getPermissionsApp());
+    const permissionsApp = getPermissionsApp();
+    if (typeof permissionsApp?.handleExternalChange === "function") permissionsApp.handleExternalChange();
+    else rerenderIfRendered(permissionsApp);
+    rerenderIfRendered(getDiagnosticsApp());
+  });
+
+  Hooks.on(HOOKS.transportSfxChanged, () => {
+    getButtonSfxApp()?.handleExternalChange?.();
     rerenderIfRendered(getDiagnosticsApp());
   });
 
@@ -152,23 +160,27 @@ export function registerHooks() {
 
 
   Hooks.on("getSceneControlButtons", (controls) => {
-    if (!controls?.tokens?.tools) return;
-    const tools = controls.tokens.tools;
-    const maxOrder = Object.values(tools).reduce((max, tool) => {
-      const order = Number(tool?.order);
-      return Number.isFinite(order) ? Math.max(max, order) : max;
-    }, 0);
-    tools.cassetteDeck = {
-      name: "cassetteDeck",
-      title: "Кассетный проигрыватель",
-      order: maxOrder + 1,
-      icon: "fa-solid fa-radio",
-      button: true,
-      visible: canOpenWidget(game.user),
-      onChange: () => {
-        void toggleWidget();
-      }
-    };
+    try {
+      if (!controls?.tokens?.tools || typeof controls.tokens.tools !== "object") return;
+      const tools = controls.tokens.tools;
+      const maxOrder = Object.values(tools).reduce((max, tool) => {
+        const order = Number(tool?.order);
+        return Number.isFinite(order) ? Math.max(max, order) : max;
+      }, 0);
+      tools.cassetteDeck = {
+        name: "cassetteDeck",
+        title: "Кассетный проигрыватель",
+        order: maxOrder + 1,
+        icon: "fa-solid fa-radio",
+        button: true,
+        visible: canOpenWidget(game.user),
+        onChange: () => {
+          void toggleWidget();
+        }
+      };
+    } catch (error) {
+      logger.warn("Failed to register Cassette Deck scene control button.", error);
+    }
   });
   Hooks.on(HOOKS.layoutOverrideChanged, () => rerenderIfRendered(getWidget()));
   Hooks.on(HOOKS.syncPulseIntervalChanged, () => SyncService.restartPulseTimer());
@@ -179,6 +191,8 @@ export function registerHooks() {
     SyncService.refreshAuthority({ reason: "user-activity" });
     if ("role" in changes) {
       Hooks.callAll(HOOKS.permissionsChanged);
+    } else if ("active" in changes) {
+      getPermissionsApp()?.handleExternalChange?.();
     }
     getLibraryApp()?.refreshUsers?.();
   });

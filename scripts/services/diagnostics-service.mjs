@@ -87,6 +87,7 @@ export function getDiagnosticsSummary() {
     library: {
       cassetteCount: library.cassettes.length,
       trackCount: library.cassettes.reduce((total, cassette) => total + (cassette.tracks?.length ?? 0), 0),
+      rawSizeBytes: JSON.stringify(library).length,
       inspection: libraryInspection
     },
     settings: {

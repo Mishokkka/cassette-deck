@@ -10,7 +10,23 @@ import {
   SETTINGS
 } from "./constants.mjs";
 import { logger } from "./logger.mjs";
-import { CassetteButtonSfxApp } from "../apps/button-sfx-app.mjs";
+
+function createSingletonMenuLauncher(loader) {
+  const AppBase = globalThis.foundry?.applications?.api?.ApplicationV2 ?? class {};
+  return class CassetteSingletonMenuLauncher extends AppBase {
+    async render(options = {}) {
+      const force = typeof options === "boolean" ? options : (options?.force ?? true);
+      try {
+        const openFn = await loader();
+        return await openFn?.({ force: Boolean(force) });
+      } catch (error) {
+        logger.error("Settings menu launcher failed.", error);
+        ui.notifications?.error?.(`Cassette Deck: ${error?.message ?? "не удалось открыть окно"}`);
+        return null;
+      }
+    }
+  };
+}
 
 function cloneDefault(value) {
   return foundry.utils.deepClone(value);
@@ -79,6 +95,7 @@ export function registerSettings() {
   });
 
   game.settings.register(MODULE_ID, SETTINGS.deckClickSfx, {
+    onChange: () => Hooks.callAll(HOOKS.transportSfxChanged),
     name: "Cassette Deck: звуки кнопок включены",
     hint: "Настраивается через отдельное меню «Звуки кнопок плеера». Старый ключ оставлен для совместимости.",
     scope: "world",
@@ -89,7 +106,10 @@ export function registerSettings() {
   });
 
   game.settings.register(MODULE_ID, SETTINGS.transportSfx, {
-    onChange: () => EffectsService.invalidateSfxCache(),
+    onChange: () => {
+      EffectsService.invalidateSfxCache();
+      Hooks.callAll(HOOKS.transportSfxChanged);
+    },
     name: "Cassette Deck: звуки кнопок плеера",
     scope: "world",
     config: false,
@@ -98,12 +118,39 @@ export function registerSettings() {
     default: cloneDefault(DEFAULT_TRANSPORT_SFX)
   });
 
+  game.settings.registerMenu(MODULE_ID, SETTINGS.libraryMenu, {
+    name: "Cassette Deck: библиотека кассет",
+    label: "Открыть библиотеку",
+    hint: "Управление кассетами, дорожками, доступом и локальной предпрослушкой.",
+    icon: "fa-solid fa-compact-disc",
+    type: createSingletonMenuLauncher(async () => (await import("../apps/cassette-library-app.mjs")).openLibraryApp),
+    restricted: true
+  });
+
+  game.settings.registerMenu(MODULE_ID, SETTINGS.permissionsMenu, {
+    name: "Cassette Deck: права управления",
+    label: "Открыть права",
+    hint: "Настройка прав игроков по умолчанию и персональных переопределений.",
+    icon: "fa-solid fa-user-lock",
+    type: createSingletonMenuLauncher(async () => (await import("../apps/permissions-app.mjs")).openPermissionsApp),
+    restricted: true
+  });
+
   game.settings.registerMenu(MODULE_ID, SETTINGS.transportSfxMenu, {
     name: "Cassette Deck: звуки кнопок плеера",
     label: "Открыть редактор звуков",
     hint: "Выбор отдельных аудиофайлов для PLAY, PAUSE, STOP, перемотки, выбора кассеты, открытия и закрытия крышки.",
     icon: "fa-solid fa-volume-high",
-    type: CassetteButtonSfxApp,
+    type: createSingletonMenuLauncher(async () => (await import("../apps/button-sfx-app.mjs")).openButtonSfxApp),
+    restricted: true
+  });
+
+  game.settings.registerMenu(MODULE_ID, SETTINGS.diagnosticsMenu, {
+    name: "Cassette Deck: диагностика",
+    label: "Открыть диагностику",
+    hint: "Состояние транспорта, аудиодвижка, socketlib, preload cache и библиотеки.",
+    icon: "fa-solid fa-stethoscope",
+    type: createSingletonMenuLauncher(async () => (await import("../apps/diagnostics-app.mjs")).openDiagnosticsApp),
     restricted: true
   });
 

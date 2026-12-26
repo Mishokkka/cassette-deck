@@ -11,54 +11,77 @@
         <button type="button" class="cd-text-button" data-action="reset-permissions">
           <i class="fa-solid fa-rotate-left"></i> Сбросить
         </button>
-        <button type="button" class="cd-text-button cd-text-button--primary" data-action="save-permissions">
+        <button type="button" class="cd-text-button cd-text-button--primary {{#if isDirty}}is-dirty{{/if}}" data-action="save-permissions">
           <i class="fa-solid fa-floppy-disk"></i> Сохранить
+          <span class="cd-dirty-badge" data-cd-dirty-badge {{#unless isDirty}}hidden{{/unless}}>•</span>
         </button>
       </div>
     </header>
 
+    <section class="cd-external-banner" role="alert" data-cd-permissions-external-banner {{#unless hasExternalChange}}hidden{{/unless}}>
+      <span>Права или список игроков были изменены в другом окне. Несохранённые изменения сохранены в форме.</span>
+      <div class="cd-external-banner__actions">
+        <button type="button" class="cd-text-button" data-action="reload-permissions">
+          <i class="fa-solid fa-rotate-right"></i> Перезагрузить
+        </button>
+      </div>
+    </section>
+
     <section class="cd-permissions__note">
       <i class="fa-solid fa-circle-info"></i>
-      <span>Игроки не отправляют аудиопути напрямую. Они запрашивают действие, GM-клиент проверяет эти права и только потом рассылает команду всем клиентам.</span>
+      <span>Игроки не отправляют аудиопути напрямую. Они запрашивают действие, GM-клиент проверяет эти права и только потом рассылает команду всем клиентам. Пресеты меняют черновик — нажмите «Сохранить», чтобы применить изменения.</span>
     </section>
+
+    <div class="cd-permissions__legend">
+      <span class="cd-permissions__legend-item">
+        <span class="cd-permissions__legend-swatch cd-permissions__legend-swatch--inherited" aria-hidden="true"></span>
+        <span>Наследуется от «по умолчанию»</span>
+      </span>
+      <span class="cd-permissions__legend-item">
+        <span class="cd-permissions__legend-swatch cd-permissions__legend-swatch--overridden" aria-hidden="true">*</span>
+        <span>Персональное переопределение (отличается от «по умолчанию»)</span>
+      </span>
+    </div>
 
     <section class="cd-permissions__table-wrap">
       <table class="cd-permissions-table">
         <thead>
           <tr>
-            <th class="cd-permissions-table__user">Пользователь</th>
+            <th scope="col" class="cd-permissions-table__user">Пользователь</th>
             {{#each definitions}}
-              <th title="{{hint}}">{{shortLabel}}</th>
+              <th scope="col" title="{{hint}}">{{shortLabel}}</th>
             {{/each}}
-            <th class="cd-permissions-table__presets">Пресеты</th>
+            <th scope="col" class="cd-permissions-table__presets">Пресет</th>
           </tr>
         </thead>
         <tbody>
           {{#each rows}}
             <tr data-permission-row data-row-kind="{{kind}}" data-row-id="{{id}}" class="{{#if isDefault}}is-default{{/if}} {{#if active}}is-active{{/if}}">
-              <td class="cd-permissions-table__user">
+              <th scope="row" class="cd-permissions-table__user">
                 <span class="cd-permissions-table__name">{{label}}</span>
                 <span class="cd-permissions-table__meta">{{sublabel}}</span>
-              </td>
+              </th>
 
               {{#each values}}
                 <td title="{{hint}}">
-                  <label class="cd-permission-check">
+                  <label class="cd-permission-check {{#unless ../isDefault}}{{#if overridden}}is-overridden{{else}}is-inherited{{/if}}{{/unless}}">
                     <input type="checkbox" data-permission-key="{{key}}" data-inherited="{{#if inherited}}true{{else}}false{{/if}}" {{#if checked}}checked{{/if}}>
-                    <span>{{label}}</span>
+                    <span class="cd-permission-check__mark" aria-hidden="true" {{#unless overridden}}hidden{{/unless}}>*</span>
+                    <span class="cd-sr-only">{{../label}}: {{label}}</span>
                   </label>
                 </td>
               {{/each}}
 
               <td class="cd-permissions-table__presets">
-                <div class="cd-permission-presets">
-                  <button type="button" class="cd-mini-button" data-action="apply-controller-preset" title="Дать управление проигрывателем">Контроллер</button>
-                  <button type="button" class="cd-mini-button" data-action="apply-viewer-preset" title="Открывать виджет и просматривать доступные кассеты без изменения общей деки">Наблюдатель</button>
-                  <button type="button" class="cd-mini-button" data-action="apply-locked-preset" title="Запретить всё">Закрыть</button>
+                <select class="cd-permission-preset-select" data-action-preset aria-label="Применить пресет для {{label}}">
+                  <option value="">Пресет…</option>
+                  <option value="controller">Контроллер</option>
+                  <option value="viewer">Наблюдатель</option>
+                  <option value="locked">Закрыть</option>
                   {{#unless isDefault}}
-                    <button type="button" class="cd-mini-button" data-action="copy-default-preset" title="Скопировать строку по умолчанию">По ум.</button>
+                    <option value="default">По умолчанию</option>
                   {{/unless}}
-                </div>
+                </select>
               </td>
             </tr>
           {{/each}}

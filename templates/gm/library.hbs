@@ -28,9 +28,12 @@
       </header>
 
       {{#if hasCassettes}}
+        <label class="cd-library__search">
+          <input type="search" value="{{searchQuery}}" placeholder="Поиск кассеты…" aria-label="Поиск кассеты в библиотеке" data-cd-library-filter>
+        </label>
         <div class="cd-library-list">
           {{#each cassettes}}
-            <button type="button" class="cd-library-list__item {{#if selected}}is-selected{{/if}}" data-action="select-cassette" data-cassette-id="{{id}}">
+            <button type="button" class="cd-library-list__item {{#if selected}}is-selected{{/if}}" data-action="select-cassette" data-cassette-id="{{id}}" data-search-text="{{searchText}}" {{#if hiddenByFilter}}hidden{{/if}}>
               <span class="cd-library-list__title">{{title}}</span>
               <span class="cd-library-list__meta">
                 {{#if discovered}}найдена{{else}}скрыта{{/if}} · {{trackCount}} дор.
@@ -68,10 +71,10 @@
               <p>ID: <code>{{selected.id}}</code></p>
             </div>
             <div class="cd-editor-head__actions">
-              <button type="button" class="cd-icon-button" data-action="move-cassette-up" title="Поднять кассету">
+              <button type="button" class="cd-icon-button" data-action="move-cassette-up" title="Поднять кассету" aria-label="Поднять кассету" {{#unless canMoveCassetteUp}}disabled{{/unless}}>
                 <i class="fa-solid fa-arrow-up"></i>
               </button>
-              <button type="button" class="cd-icon-button" data-action="move-cassette-down" title="Опустить кассету">
+              <button type="button" class="cd-icon-button" data-action="move-cassette-down" title="Опустить кассету" aria-label="Опустить кассету" {{#unless canMoveCassetteDown}}disabled{{/unless}}>
                 <i class="fa-solid fa-arrow-down"></i>
               </button>
               <button type="button" class="cd-text-button" data-action="duplicate-cassette">
@@ -80,8 +83,9 @@
               <button type="button" class="cd-text-button cd-text-button--danger" data-action="delete-cassette">
                 <i class="fa-solid fa-trash"></i> Удалить
               </button>
-              <button type="button" class="cd-text-button cd-text-button--primary" data-action="save-cassette">
+              <button type="button" class="cd-text-button cd-text-button--primary {{#if isDirty}}is-dirty{{/if}}" data-action="save-cassette">
                 <i class="fa-solid fa-floppy-disk"></i> Сохранить
+                <span class="cd-dirty-badge" data-cd-dirty-badge {{#unless isDirty}}hidden{{/unless}}>•</span>
               </button>
             </div>
           </header>
@@ -182,7 +186,7 @@
             <header class="cd-section-head">
               <div>
                 <h3>Дорожки</h3>
-                <p>Поддерживаются: ogg, mp3, wav, flac, webm. Remote URL пока намеренно запрещены.</p>
+                <p>Поддерживаются: ogg, oga, mp3, wav, flac, webm, m4a, aac. Remote URL пока намеренно запрещены.</p>
               </div>
               <button type="button" class="cd-text-button" data-action="add-track">
                 <i class="fa-solid fa-plus"></i> Добавить дорожку
@@ -195,20 +199,20 @@
                   <article class="cd-track-row {{#if pathIsInvalid}}is-invalid{{/if}}" data-track-row data-track-id="{{id}}">
                     <div class="cd-track-row__top">
                       <label class="cd-field">
-                        <span>Название дорожки</span>
+                        <span>Название дорожки {{#if durationLabel}}<span class="cd-track-duration" title="Известная длительность">{{durationLabel}}</span>{{/if}}</span>
                         <input type="text" data-track-field="title" value="{{title}}" autocomplete="off">
                       </label>
                       <div class="cd-track-row__actions">
-                        <button type="button" class="cd-icon-button {{#if isPreviewing}}is-previewing{{/if}}" data-action="preview-track" title="{{#if isPreviewing}}Остановить предпрослушку{{else}}Локальная предпрослушка{{/if}}" aria-label="Предпрослушка дорожки" aria-pressed="{{#if isPreviewing}}true{{else}}false{{/if}}">
+                        <button type="button" class="cd-icon-button {{#if isPreviewing}}is-previewing{{/if}}" data-action="preview-track" title="{{#if isPreviewing}}Остановить предпрослушку{{else}}Локальная предпрослушка{{/if}}" aria-label="Предпрослушка дорожки «{{title}}»" aria-pressed="{{#if isPreviewing}}true{{else}}false{{/if}}">
                           <i class="fa-solid {{#if isPreviewing}}fa-stop{{else}}fa-headphones{{/if}}"></i>
                         </button>
-                        <button type="button" class="cd-icon-button" data-action="move-track-up" title="Поднять дорожку">
+                        <button type="button" class="cd-icon-button" data-action="move-track-up" title="Поднять дорожку" aria-label="Поднять дорожку «{{title}}»" {{#if isFirst}}disabled{{/if}}>
                           <i class="fa-solid fa-arrow-up"></i>
                         </button>
-                        <button type="button" class="cd-icon-button" data-action="move-track-down" title="Опустить дорожку">
+                        <button type="button" class="cd-icon-button" data-action="move-track-down" title="Опустить дорожку" aria-label="Опустить дорожку «{{title}}»" {{#if isLast}}disabled{{/if}}>
                           <i class="fa-solid fa-arrow-down"></i>
                         </button>
-                        <button type="button" class="cd-icon-button cd-icon-button--danger" data-action="remove-track" title="Удалить дорожку">
+                        <button type="button" class="cd-icon-button cd-icon-button--danger" data-action="remove-track" title="Удалить дорожку" aria-label="Удалить дорожку «{{title}}»">
                           <i class="fa-solid fa-xmark"></i>
                         </button>
                       </div>
@@ -217,16 +221,14 @@
                     <label class="cd-field">
                       <span>Файл</span>
                       <div class="cd-input-row">
-                        <input type="text" data-track-field="path" value="{{path}}" autocomplete="off" placeholder="worlds/my-world/audio/cassette.ogg">
-                        <button type="button" class="cd-icon-button" data-action="browse-audio" title="Выбрать аудио">
+                        <input type="text" data-track-field="path" value="{{path}}" autocomplete="off" aria-invalid="{{#if pathIsInvalid}}true{{else}}false{{/if}}" aria-describedby="cd-track-warning-{{id}}" placeholder="worlds/my-world/audio/cassette.ogg">
+                        <button type="button" class="cd-icon-button" data-action="browse-audio" title="Выбрать аудио" aria-label="Выбрать аудио для «{{title}}»">
                           <i class="fa-solid fa-folder-open"></i>
                         </button>
                       </div>
                     </label>
 
-                    {{#if pathIsInvalid}}
-                      <p class="cd-warning">Путь выглядит небезопасно или имеет неподдерживаемое расширение.</p>
-                    {{/if}}
+                    <p class="cd-warning" id="cd-track-warning-{{id}}" data-track-warning {{#unless pathIsInvalid}}hidden{{/unless}}>Путь выглядит небезопасно или имеет неподдержиемое расширение.</p>
 
                     <label class="cd-field">
                       <span>Теги</span>

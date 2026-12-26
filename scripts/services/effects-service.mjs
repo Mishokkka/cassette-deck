@@ -89,23 +89,31 @@ export class EffectsService {
     };
   }
 
-  static async playTransportClick(action = "click", { enabled = true, settingsOverride = null } = {}) {
-    if (!enabled || !personalGain()) return false;
+  static async playTransportClick(action = "click", { enabled = true, settingsOverride = null, detailed = false } = {}) {
+    const finish = (ok, mode = "none", fallbackUsed = false, reason = null) => (
+      detailed ? { ok, mode, fallbackUsed, reason } : ok
+    );
+    if (!enabled) return finish(false, "none", false, "disabled");
+    if (!personalGain()) return finish(false, "none", false, "muted");
     const currentGeneration = generation;
-    if (!settingsOverride && !getSettingSafe(SETTINGS.deckClickSfx, true)) return false;
+    if (!settingsOverride && !getSettingSafe(SETTINGS.deckClickSfx, true)) return finish(false, "none", false, "disabled");
 
     const clickAction = normalizeTransportSfxAction(action);
     const sfx = settingsOverride ? normalizeTransportSfxSettings(settingsOverride) : readTransportSfxSettings();
     const path = sfx.actions?.[clickAction] ?? "";
+    let fileFailed = false;
 
     if (path) {
       const played = await playAudioFile(path, resolveTransportSfxVolume(clickAction, sfx.volume));
-      if (currentGeneration !== generation || !personalGain()) return false;
-      if (played) return true;
+      if (currentGeneration !== generation || !personalGain()) return finish(false, "none", false, "interrupted");
+      if (played) return finish(true, "file", false, null);
+      fileFailed = true;
     }
 
-    if (!sfx.fallbackSynth) return false;
-    return playSynthClick(clickAction, resolveTransportSfxVolume(clickAction, sfx.volume));
+    if (!sfx.fallbackSynth) return finish(false, "none", false, fileFailed ? "file-failed" : "no-sound");
+    const synthPlayed = await playSynthClick(clickAction, resolveTransportSfxVolume(clickAction, sfx.volume));
+    if (synthPlayed) return finish(true, "synth", fileFailed, fileFailed ? "file-failed" : null);
+    return finish(false, "none", false, fileFailed ? "file-failed" : "synth-unavailable");
   }
 
   static getPresetOptions() {

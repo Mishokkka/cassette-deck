@@ -4,7 +4,8 @@ import { saveJsonFile } from "../core/file-utils.mjs";
 import { getEffectPresetChoices } from "../services/effects-service.mjs";
 import { CASSETTE_ACCESS_MODES, createEmptyTrack, normalizeCassetteLabel } from "../models/cassette.mjs";
 import { isSafeAudioPath } from "../models/validators.mjs";
-import { clampNumber } from "../core/utils.mjs";
+import { clampNumber, normalizeDuration } from "../core/utils.mjs";
+import { PreloadService } from "../services/preload-service.mjs";
 import { LibraryPreviewController } from "../services/audio/library-preview-controller.mjs";
 import { openPermissionsApp } from "./permissions-app.mjs";
 import {
@@ -32,6 +33,7 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
     tag: "section",
     window: {
       frame: true,
+      resizable: true,
       title: "Cassette Deck: библиотека кассет",
       icon: "fa-solid fa-compact-disc"
     },
@@ -63,8 +65,8 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
   #disposed = false;
   #closingApproved = false;
   #importInput = null;
-  #rawSizeRevision = null;
-  #rawSizeValue = 0;
+  #searchQuery = "";
+  #pendingUiState = null;
   #previewController;
 
   constructor(options = {}) {
@@ -105,32 +107,38 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
     const decoratedSelected = selected ? this.#decorateCassette(selected) : null;
     const accessMode = decoratedSelected?.access?.mode ?? "unlocked";
     const hasConflict = Boolean(this.#dirty && this.#conflictRevision !== null && this.#conflictRevision !== this.#draftBaseRevision);
-    if (this.#rawSizeRevision !== library.revision) {
-      this.#rawSizeRevision = library.revision;
-      this.#rawSizeValue = JSON.stringify(library).length;
-    }
+    const selectedIndex = cassettes.findIndex((cassette) => cassette.id === this.#selectedCassetteId);
+    const searchNeedle = this.#searchQuery.trim().toLowerCase();
     this.#renderedRevision = library.revision;
 
     return {
       ...context,
       moduleTitle: MODULE_TITLE,
       isGM: game.user.isGM,
-      cassettes: cassettes.map((cassette) => ({
-        id: cassette.id,
-        title: cassette.title,
-        discovered: Boolean(cassette.discovered),
-        selected: cassette.id === this.#selectedCassetteId,
-        trackCount: Array.isArray(cassette.tracks) ? cassette.tracks.length : 0
-      })),
+      cassettes: cassettes.map((cassette) => {
+        const searchText = this.#buildCassetteSearchText(cassette);
+        return {
+          id: cassette.id,
+          title: cassette.title,
+          discovered: Boolean(cassette.discovered),
+          selected: cassette.id === this.#selectedCassetteId,
+          trackCount: Array.isArray(cassette.tracks) ? cassette.tracks.length : 0,
+          searchText,
+          hiddenByFilter: Boolean(searchNeedle) && !searchText.includes(searchNeedle)
+        };
+      }),
       selected: decoratedSelected,
       hasCassettes: cassettes.length > 0,
+      searchQuery: this.#searchQuery,
+      isDirty: this.#dirty,
+      canMoveCassetteUp: selectedIndex > 0,
+      canMoveCassetteDown: selectedIndex >= 0 && selectedIndex < cassettes.length - 1,
       presetChoices: getEffectPresetChoices().map((preset) => ({
         ...preset,
         selected: preset.id === (decoratedSelected?.effects?.preset ?? "clean")
       })),
       labelFontChoices: this.#getLabelFontChoices(decoratedSelected?.label?.font ?? ""),
       accessModes: this.#getAccessModes(decoratedSelected?.access?.mode ?? "unlocked"),
-      libraryRawSize: this.#rawSizeValue,
       hasConflict,
       conflictRevision: this.#conflictRevision,
       showAccessUsers: accessMode === "users",
@@ -147,15 +155,19 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
     this.element.removeEventListener("click", this.#onActionClick);
     this.element.removeEventListener("input", this.#onFormInput);
     this.element.removeEventListener("change", this.#onFormChange);
+    this.element.removeEventListener("keydown", this.#onKeyDown);
     this.element.addEventListener("click", this.#onActionClick);
     this.element.addEventListener("input", this.#onFormInput);
     this.element.addEventListener("change", this.#onFormChange);
+    this.element.addEventListener("keydown", this.#onKeyDown);
 
     this.#importInput?.removeEventListener?.("change", this.#onImportFileSelected);
     this.#importInput = this.element.querySelector("[data-cd-import-input]");
     this.#importInput?.addEventListener("change", this.#onImportFileSelected);
     this.#updateAccessSectionVisibility();
     this.#syncPreviewButtons();
+    this.#syncDirtyIndicator();
+    this.#restoreUiState();
   }
 
   #isAlive() {
@@ -303,18 +315,112 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
     if (this.#isAlive()) void this.render({ force: true });
   }
 
+  #buildCassetteSearchText(cassette) {
+    const parts = [cassette?.title, cassette?.description];
+    for (const track of cassette?.tracks ?? []) {
+      parts.push(track?.title);
+      parts.push(Array.isArray(track?.tags) ? track.tags.join(" ") : track?.tags);
+    }
+    return parts.filter(Boolean).join(" ").toLowerCase();
+  }
+
+  #applyLibraryFilter(rawQuery) {
+    this.#searchQuery = String(rawQuery ?? "");
+    const needle = this.#searchQuery.trim().toLowerCase();
+    for (const item of this.element?.querySelectorAll?.("[data-action='select-cassette']") ?? []) {
+      const hay = String(item.dataset?.searchText ?? item.textContent ?? "").toLowerCase();
+      item.hidden = Boolean(needle) && !hay.includes(needle);
+    }
+  }
+
+  #syncDirtyIndicator() {
+    const saveBtn = this.element?.querySelector?.("[data-action='save-cassette']");
+    saveBtn?.classList?.toggle("is-dirty", this.#dirty);
+    const badge = this.element?.querySelector?.("[data-cd-dirty-badge]");
+    if (badge) badge.hidden = !this.#dirty;
+  }
+
+  #setTrackRowInvalid(row, rawPath) {
+    if (!row) return;
+    const path = String(rawPath || "").trim();
+    const invalid = Boolean(path) && !isSafeAudioPath(path, { allowRemote: false });
+    row.classList?.toggle("is-invalid", invalid);
+    const input = row.querySelector?.("[data-track-field='path']");
+    input?.setAttribute?.("aria-invalid", String(invalid));
+    const warning = row.querySelector?.("[data-track-warning]");
+    if (warning) warning.hidden = !invalid;
+  }
+
+  #captureUiState(focusTarget = null) {
+    const editor = this.element?.querySelector?.(".cd-library__editor");
+    const sidebar = this.element?.querySelector?.(".cd-library-list");
+    this.#pendingUiState = {
+      editorScrollTop: editor && Number.isFinite(Number(editor.scrollTop)) ? Number(editor.scrollTop) : null,
+      sidebarScrollTop: sidebar && Number.isFinite(Number(sidebar.scrollTop)) ? Number(sidebar.scrollTop) : null,
+      focusTarget
+    };
+  }
+
+  #restoreUiState() {
+    const state = this.#pendingUiState;
+    this.#pendingUiState = null;
+    if (!state || !this.element) return;
+
+    const editor = this.element.querySelector?.(".cd-library__editor");
+    if (editor && state.editorScrollTop !== null) editor.scrollTop = state.editorScrollTop;
+    const sidebar = this.element.querySelector?.(".cd-library-list");
+    if (sidebar && state.sidebarScrollTop !== null) sidebar.scrollTop = state.sidebarScrollTop;
+
+    const target = state.focusTarget;
+    if (!target) return;
+    let node = null;
+    if (target.trackId) {
+      const row = Array.from(this.element.querySelectorAll?.("[data-track-row]") ?? [])
+        .find((el) => el.dataset?.trackId === target.trackId);
+      if (row) {
+        if (target.selector) {
+          const preferred = row.querySelector?.(target.selector);
+          if (preferred && !preferred.disabled) node = preferred;
+        }
+        if (!node && target.fallbackSelector) {
+          const fallback = row.querySelector?.(target.fallbackSelector);
+          if (fallback && !fallback.disabled) node = fallback;
+        }
+        if (!node) node = row.querySelector?.("[data-track-field='title']");
+      }
+    } else if (target.selector) {
+      node = this.element.querySelector?.(target.selector);
+    }
+    node?.focus?.({ preventScroll: true });
+  }
+
+  #onKeyDown = (event) => {
+    if (!(event?.ctrlKey || event?.metaKey)) return;
+    if (String(event?.key || "").toLowerCase() !== "s") return;
+    event.preventDefault();
+    void this.#saveCassette().catch((error) => {
+      logger.error("Library shortcut save failed.", error);
+      ui.notifications?.error?.(`Cassette Deck: ${error?.message ?? "ошибка библиотеки"}`);
+    });
+  };
+
   #syncDraftFromEvent(event) {
     const target = event?.target;
-    if (target?.matches?.("[data-cd-import-input]")) return null;
+    if (target?.matches?.("[data-cd-import-input], [data-cd-library-filter]")) return null;
     if (!target?.closest?.("[data-cd-library-form]")) return null;
     if (this.#draftBaseRevision === null) this.#draftBaseRevision = readLibrary().revision;
     this.#editGeneration += 1;
     this.#dirty = true;
     this.#draft = this.#collectCassetteFromForm();
+    this.#syncDirtyIndicator();
     return target;
   }
 
   #onFormInput = (event) => {
+    if (event?.target?.matches?.("[data-cd-library-filter]")) {
+      this.#applyLibraryFilter(event.target.value);
+      return;
+    }
     const target = this.#syncDraftFromEvent(event);
     if (!target) return;
     if (target.name === "effectPreset" || target.name === "effectIntensity") {
@@ -322,6 +428,7 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
     }
     if (target.matches?.("[data-track-field='path']")) {
       const row = target.closest?.("[data-track-row]");
+      this.#setTrackRowInvalid(row, target.value);
       this.#previewController.stopIfTrackOrPathChanged({
         cassetteId: this.#selectedCassetteId,
         trackId: row?.dataset?.trackId ?? null,
@@ -331,6 +438,10 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
   };
 
   #onFormChange = (event) => {
+    if (event?.target?.matches?.("[data-cd-library-filter]")) {
+      this.#applyLibraryFilter(event.target.value);
+      return;
+    }
     const target = this.#syncDraftFromEvent(event);
     if (!target) return;
     if (target.name === "accessMode") this.#updateAccessSectionVisibility();
@@ -339,6 +450,7 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
     }
     if (target.matches?.("[data-track-field='path']")) {
       const row = target.closest?.("[data-track-row]");
+      this.#setTrackRowInvalid(row, target.value);
       this.#previewController.stopIfTrackOrPathChanged({
         cassetteId: this.#selectedCassetteId,
         trackId: row?.dataset?.trackId ?? null,
@@ -748,7 +860,9 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
     if (!this.#selectedCassetteId) return;
     if (this.#draftBaseRevision === null) this.#draftBaseRevision = readLibrary().revision;
     const cassette = this.#collectCassetteFromForm();
-    cassette.tracks.push(createEmptyTrack());
+    const newTrack = createEmptyTrack();
+    cassette.tracks.push(newTrack);
+    this.#captureUiState({ trackId: newTrack.id, selector: "[data-track-field='title']" });
     this.#editGeneration += 1;
     this.#draft = cassette;
     this.#dirty = true;
@@ -762,7 +876,14 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
       this.#previewController.stop();
     }
     const cassette = this.#collectCassetteFromForm();
+    const removedIndex = cassette.tracks.findIndex((track) => track.id === trackId);
     cassette.tracks = cassette.tracks.filter((track) => track.id !== trackId);
+    const nextTrack = cassette.tracks[Math.min(Math.max(0, removedIndex), cassette.tracks.length - 1)] ?? null;
+    this.#captureUiState(
+      nextTrack
+        ? { trackId: nextTrack.id, selector: "[data-track-field='title']" }
+        : { selector: "[data-action='add-track']" }
+    );
     this.#editGeneration += 1;
     this.#draft = cassette;
     this.#dirty = true;
@@ -776,11 +897,17 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
     const index = cassette.tracks.findIndex((track) => track.id === trackId);
     if (index < 0) return;
 
-    const targetIndex = Math.max(0, Math.min(cassette.tracks.length - 1, index + (Number(direction) < 0 ? -1 : 1)));
+    const delta = Number(direction) < 0 ? -1 : 1;
+    const targetIndex = Math.max(0, Math.min(cassette.tracks.length - 1, index + delta));
     if (targetIndex === index) return;
 
     const [track] = cassette.tracks.splice(index, 1);
     cassette.tracks.splice(targetIndex, 0, track);
+    this.#captureUiState({
+      trackId,
+      selector: delta < 0 ? "[data-action='move-track-up']" : "[data-action='move-track-down']",
+      fallbackSelector: delta < 0 ? "[data-action='move-track-down']" : "[data-action='move-track-up']"
+    });
     this.#editGeneration += 1;
     this.#draft = cassette;
     this.#dirty = true;
@@ -924,6 +1051,7 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
 
   async _preClose(options) {
     this.#disposed = true;
+    this.#pendingUiState = null;
     this.#previewController.stop();
     this.#awaitingEchoRevision = null;
     this.#pendingSelectedCassetteId = undefined;
@@ -932,6 +1060,7 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
     this.element?.removeEventListener?.("click", this.#onActionClick);
     this.element?.removeEventListener?.("input", this.#onFormInput);
     this.element?.removeEventListener?.("change", this.#onFormChange);
+    this.element?.removeEventListener?.("keydown", this.#onKeyDown);
     this.#importInput?.removeEventListener?.("change", this.#onImportFileSelected);
     this.#importInput = null;
     if (libraryAppInstance === this) libraryAppInstance = null;
@@ -962,12 +1091,20 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
   #decorateCassette(cassette) {
     const clone = foundry.utils.deepClone(cassette);
     clone.label = normalizeCassetteLabel(clone.label ?? {});
-    clone.tracks = (clone.tracks ?? []).map((track) => ({
-      ...track,
-      isPreviewing: this.#previewController.isPreviewingTrack(clone.id, track.id),
-      pathIsInvalid: Boolean(track.path) && !isSafeAudioPath(track.path, { allowRemote: false }),
-      tagText: Array.isArray(track.tags) ? track.tags.join(", ") : String(track.tags || "")
-    }));
+    const tracks = clone.tracks ?? [];
+    clone.tracks = tracks.map((track, index) => {
+      const knownDuration = normalizeDuration(track.duration)
+        ?? (track.path ? PreloadService.getCachedDuration(track.path) : null);
+      return {
+        ...track,
+        isFirst: index === 0,
+        isLast: index === tracks.length - 1,
+        durationLabel: knownDuration ? formatTrackDuration(knownDuration) : "",
+        isPreviewing: this.#previewController.isPreviewingTrack(clone.id, track.id),
+        pathIsInvalid: Boolean(track.path) && !isSafeAudioPath(track.path, { allowRemote: false }),
+        tagText: Array.isArray(track.tags) ? track.tags.join(", ") : String(track.tags || "")
+      };
+    });
     return clone;
   }
 
@@ -994,6 +1131,16 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
       }
     }).render(picker ? { force: true } : true);
   }
+}
+
+function formatTrackDuration(seconds) {
+  const total = Math.max(0, Math.round(Number(seconds) || 0));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  const mm = String(minutes).padStart(2, "0");
+  const ss = String(secs).padStart(2, "0");
+  return hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
 function collectFoundryFonts() {
@@ -1059,7 +1206,9 @@ export async function openLibraryApp({ force = true } = {}) {
   }
 
   if (!libraryAppInstance) libraryAppInstance = new CassetteLibraryApp();
-  await libraryAppInstance.render({ force: true });
-  if (force) libraryAppInstance.bringToFront();
+  if (!libraryAppInstance.rendered) {
+    await libraryAppInstance.render({ force: true });
+  }
+  if (force) libraryAppInstance.bringToFront?.();
   return libraryAppInstance;
 }
