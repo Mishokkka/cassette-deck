@@ -98,4 +98,3 @@ knowledge_base:
     enabled: true
     filePatterns:
       - "ARCHITECTURE.md"
-      - "PLAN.md"

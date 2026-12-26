@@ -1,6 +1,6 @@
-# Архитектура модуля Cassette Deck (v2.0 / Foundry VTT v13)
+# Архитектура модуля Cassette Deck (v2.0.0 / Foundry VTT v13)
 
-Этот документ фиксирует целевую архитектуру **Cassette Deck v2.0**, границы ответственности слоёв, принятые инженерные решения и ограничения. Документ используется как опорный контракт при разработке этапов [`PLAN.md`](PLAN.md) и автоматическом ревью PR (CodeRabbit).
+Этот документ фиксирует архитектуру релиза **Cassette Deck v2.0.0**, границы ответственности слоёв, принятые инженерные решения и ограничения. Документ используется как опорный контракт при сопровождении модуля и автоматическом ревью PR (CodeRabbit).
 
 ---
 
@@ -26,7 +26,8 @@ cassette-deck/
 ├── package.json                 # Скрипты check:syntax, test, check
 ├── .coderabbit.yaml             # Правила и контекст ревью PR для CodeRabbit
 ├── ARCHITECTURE.md              # Этот документ (контракт архитектуры)
-├── PLAN.md                      # Поэтапный план перехода v1.1.8 -> v2.0.0
+├── CHANGELOG.md                 # История релизов
+├── README.md                    # Пользовательская документация и API
 ├── scripts/
 │   ├── main.mjs                 # Точка входа: init (настройки, API, keybindings), socketlib.ready, ready
 │   ├── hooks.mjs                # Регистрация и роутинг Foundry/модульных хуков (включая getSceneControlButtons)
@@ -55,10 +56,11 @@ cassette-deck/
 │   │   ├── preload-service.mjs  # Ограниченный LRU-кеш metadata длительности и приоритетный прогрев треков
 │   │   ├── diagnostics-service.mjs # Сбор снимка состояния для окна диагностики и QA-проверок
 │   │   └── audio/               # Низкоуровневая Web Audio и HTMLAudio обвязка
-│   │       ├── shared-audio-context.mjs # Единый AudioContext для основного звука, SFX и предпрослушки GM
-│   │       ├── native-audio-handle.mjs  # 3-состояния вывода (direct/attached-dry/attached-dsp), DSP и fade
-│   │       ├── shuttle-preview.mjs      # Ускоренный слышимый скан при перемотке (REW/FWD/NEXT/PREV)
-│   │       └── command-generation.mjs   # Определение mutating-команд и нормализация громкости
+│   │       ├── shared-audio-context.mjs     # Единый AudioContext для основного звука, SFX и предпрослушки GM
+│   │       ├── native-audio-handle.mjs      # 3 состояния вывода (direct/attached-dry/attached-dsp), DSP и fade
+│   │       ├── library-preview-controller.mjs # Изолированная локальная предпрослушка GM в Библиотеке
+│   │       ├── shuttle-preview.mjs          # Ускоренный слышимый скан при перемотке (REW/FWD/NEXT/PREV)
+│   │       └── command-generation.mjs       # Определение mutating-команд и нормализация громкости
 │   └── apps/                    # Окна ApplicationV2
 │       ├── cassette-widget.mjs  # Главный виджет плеера (Patch vs Structural Render)
 │       ├── cassette-library-app.mjs # Редактор библиотеки кассет (черновик + локальная предпрослушка GM)
@@ -77,22 +79,14 @@ cassette-deck/
 │           └── widget-calibration-controller.mjs
 ├── templates/                   # Handlebars шаблоны (.hbs)
 ├── styles/                      # Модульные CSS, изолированные под .cassette-deck
-├── assets/                      # Шрифты (digital-7.ttf) и WebP ассеты player-v2
+├── assets/                      # Шрифты (digital-7.ttf, tektur.ttf + OFL) и WebP ассеты player-v2
 ├── tests/                       # Автотесты на node:test
 └── tools/check-syntax.mjs       # Проверка синтаксиса всех .mjs
 ```
 
-### Планово удаляемый legacy из `v1.1.8` (Этап 2)
-Следующие элементы `v1.1.8` присутствуют в текущем дереве и подлежат удалению в рамках **Этапа 2**:
-- `scripts/services/audio/foundry-sound-handle.mjs` и скрытая настройка `SETTINGS.audioEngine`.
-- Скрытая настройка `SETTINGS.widgetSkin` и неиспользуемые CSS-селекторы старых скинов.
-- Сессионный слой `socket.mjs` (`gmIssueSession`, `clientReceiveSession`, карты токенов, цикл опроса БД на 480 мс, `validateCommandAgainstState`, `stableStringify`).
-- Дублирование объекта `command` внутри world setting `deckState`.
-- Раздувающий загрузку мира `SETTINGS.migrationBackup` (удаляется после успешного завершения и проверки миграции v6).
-
 ---
 
-## 3. Сеть, авторитет и синхронизация (целевая модель v2.0)
+## 3. Сеть, авторитет и синхронизация (модель v2.0.0)
 
 ### 3.1. Выбор Authority-GM и единое время
 - **Единый Authority-GM (`authority.mjs`):** опирается на встроенный в Foundry v13 `game.users.activeGM`. Для изолированных Node-тестов fallback сортирует активных GM строго по `(b.role - a.role) || String(a.id).localeCompare(String(b.id))` (что совпадает с приоритетом `GAMEMASTER > ASSISTANT` в ядре Foundry). Wall-clock аренда `AUTHORITY_LEASE_MS` удалена.
@@ -152,7 +146,7 @@ flowchart LR
   MASTER --> OUT["AudioContext.destination"]
 ```
 
-- **Физический бюджет детонации Wow & Flutter:** вместо ступенчатого `setInterval(playbackRate)` применяются два непрерывных LFO (`Wow` ~0.55 Гц + `Flutter` ~6.8 Гц) на `DelayNode` (базовая задержка `0.020s`, `maxDelayTime: 0.05s`). Амплитуда `A` вычисляется раздельно по допустимому пиковому отклонению скорости $D$ через $A = D / (2\pi f)$ с общим предохранителем суммарной глубины `<= 0.015s`.
+- **Физический бюджет детонации Wow & Flutter:** вместо ступенчатого `setInterval(playbackRate)` применяются два непрерывных LFO (`Wow` ~0.55 Гц + `Flutter` ~6.8 Гц) на `DelayNode` (базовая задержка `0.020s`, `maxDelayTime: 0.05s`). Амплитуда `A` вычисляется раздельно по допустимому пиковому отклонению скорости $D$ через $A = D / (2\pi f)$ с общим предохранителем суммарной глубины `<= 0.015s`. Кривая `WaveShaperNode` строится по нечётному числу отсчётов (`2049`), гарантируя нулевое DC-смещение в центре (`curve[1024] === 0`).
 - При активных эффектах включается `preservesPitch = false` (естественная просадка тона при замедлении ленты), а при отключении или на `clean` обязательно возвращается `preservesPitch = true`, чтобы `nudgeSync` (±3.5%) не расстраивал чистую музыку.
 - Сетевой фон 50/100 Гц подключается **после** `dropoutGain` прямо в `#masterGain`, чтобы `noiseHighpass` не вырезал низкие частоты, а осыпание оксида на плёнке не глушило фон блока питания.
 - При паузе, стопе или переключении в `clean` все LFO-осцилляторы останавливаются/отключаются, запланированные события `AudioParam` сбрасываются, а шум и фон глушатся до восстановления `#masterGain`.
@@ -177,16 +171,16 @@ flowchart LR
   - Ширина принадлежит только CSS-переменной `--cd-widget-width` (AppV2 остаётся на `width: "auto"`).
   - Тень `filter: drop-shadow(...)` расположена только на неподвижном `.cd-player-shell__cassette-base`, а не на контейнере вращающихся катушек.
   - Строгая граница **Patch (`#syncDomFromState`)** (статус, прогресс, кнопки, крышка, катушки без пересоздания `<img>`, кассета, бегущая строка, расшифровка, сторона полки) vs **Structural Render** (права, состав библиотеки, калибровка, выделенный хук `HOOKS.layoutOverrideChanged`).
-  - Постоянно смонтированные слои кассеты/крышек (`hidden` + `.cd-widget [hidden] { display: none !important; }`) и полки (`.is-open` + `inert`), безопасные pointer-контроллеры (`.active`, `onInteractionEnd`, `detach()` в `attach()`), мгновенный `0ms` визуальный клик на `REW`/`FWD`, адаптивная сторона полки и переключатель `OPEN`.
-  - Ретро-СССР бегущая строка располагается строго **под** `.cd-player-shell`, не затрагивая калибровку `player-v2`. Расшифровка (`transcript`) рендерится строго как plain text и отображается только при непустом тексте и наличии у пользователя прав видимости текущей кассеты.
-- **Редактор библиотеки (`CassetteLibraryApp`):**
-  - Явная модель черновика (`#draft` + неизменная `#draftBaseRevision` + отслеживание `#lastSelfSavedRevision` для выявления параллельной правки другого GM без затирания локального черновика).
-  - Правки дорожек живут в черновике до нажатия «Сохранить»; кнопка локальной предпрослушки GM использует изолированный preview-хэндл, не влияющий на мировой транспорт и `deckState`.
+  - Постоянно смонтированные слои кассеты/крышек (`hidden` + `.cd-widget [hidden] { display: none !important; }`) и полки (`.is-open` + `inert`), безопасные pointer-контроллеры (`.active`, `onInteractionEnd`, `detach()` в `attach()`), мгновенный `0ms` визуальный клик на `REW`/`FWD`, адаптивная сторона полки и переключатель `OPEN` (для `selectCassette` управляет общей крышкой, для чистого наблюдателя `browseUnlocked` без `selectCassette` открывает только локальный список кассет без остановки общей деки).
+  - Ретро-СССР бегущая строка располагается строго **под** `.cd-player-shell`, не затрагивая калибровку `player-v2`. Расшифровка (`transcript`) рендерится строго как plain text, отображается только при непустом тексте и правах видимости кассеты, и автоматически открывается вверх (`.is-above`) у нижнего края экрана (или `.is-inset` на экстремально низком viewport). Единый стиль дисплея обеспечивают `Digital-7` (цифровые табло) и кириллический `Tektur` (`CassetteDeckDisplay`, SIL OFL v1.1).
+- **GM-окна (`CassetteLibraryApp`, `CassettePermissionsApp`, `CassetteButtonSfxApp`, `DiagnosticsApp`):**
+  - Все 4 окна поддерживают `window.resizable = true`, window-aware адаптивность через `@container (container-type: inline-size)`, синглтон-ярлыки `restricted: true` в Module Settings и игнорируют системные кнопки `.window-header` (`data-action="close"` и др.) в `#onActionClick`.
+  - В `CassetteLibraryApp` используется явная модель черновика (`#draft` + неизменная `#draftBaseRevision` + отслеживание `#lastSelfSavedRevision` и окна эха), 12-колоночная сетка метаданных со слайдером силы эффекта, живой поиск с пустым состоянием, нумерация дорожек `#01`, сворачиваемые пустые заметки/транскрипты и изолированная локальная предпрослушка GM.
 
 ---
 
-## 6. Процесс разработки и ветвления
+## 6. Ветвление и выпуск
 
-- `deprecated-legacy` — замороженный снимок версии `v1.1.8` (`2b00530`).
-- `main` — целевая ветка развития `v2.0`.
-- Каждый из 4 этапов [`PLAN.md`](PLAN.md) разрабатывается в отдельной ветке (`feat/stage-1-...`, `feat/stage-2-...`, `feat/stage-3-...`, `feat/stage-4-...`) и вливается в `main` через отдельный Pull Request с прохождением `npm run check` и ревью CodeRabbit.
+- `main` — основная ветка релиза **`v2.0.0`** (тег `v2.0.0`).
+- `deprecated-legacy` — замороженный архивный снимок версии `v1.1.8` (`2b00530`).
+- Все изменения проходят обязательную проверку `npm run check` (`tools/check-syntax.mjs` + `node --test tests/*.test.mjs`).
