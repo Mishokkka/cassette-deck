@@ -87,6 +87,7 @@ export function getDiagnosticsSummary() {
     library: {
       cassetteCount: library.cassettes.length,
       trackCount: library.cassettes.reduce((total, cassette) => total + (cassette.tracks?.length ?? 0), 0),
+      rawSizeBytes: measureUtf8Bytes(JSON.stringify(library)),
       inspection: libraryInspection
     },
     settings: {
@@ -102,6 +103,13 @@ export function getDiagnosticsSummary() {
 
   summary.qa = buildQaChecks(summary, library);
   return summary;
+}
+
+const utf8Encoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
+
+function measureUtf8Bytes(text) {
+  const value = String(text ?? "");
+  return utf8Encoder ? utf8Encoder.encode(value).length : value.length;
 }
 
 function safeGetSetting(key) {

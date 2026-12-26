@@ -1,4 +1,6 @@
 .cd-button-sfx-app .window-content {
+  display: flex;
+  flex-direction: column;
   padding: 0;
   background: transparent;
   overflow: hidden;
@@ -6,15 +8,17 @@
 }
 
 .cd-button-sfx {
-  display: grid;
-  grid-template-rows: auto auto minmax(0, 1fr);
-  gap: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 1 1 auto;
   height: 100%;
-  min-height: 520px;
+  min-height: 0;
   padding: 14px;
   background: rgba(31, 29, 25, 0.96);
   color: var(--cd-text);
   font-family: var(--cd-font);
+  container-type: inline-size;
 }
 
 .cd-button-sfx__head {
@@ -49,18 +53,34 @@
 
 .cd-button-sfx__global {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 120px;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(170px, 210px);
   gap: 10px;
   align-items: end;
 }
 
-.cd-check-field--inline {
-  align-self: center;
-  min-height: 30px;
+.cd-button-sfx__volume-label {
+  color: var(--cd-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
 }
 
+.cd-volume-control {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 68px;
+  gap: 8px;
+  align-items: center;
+}
 
-.cd-button-sfx input,
+.cd-volume-control input[type="range"] {
+  width: 100%;
+  margin: 0;
+  accent-color: var(--cd-accent);
+  cursor: pointer;
+}
+
+.cd-button-sfx input:not([type="checkbox"]):not([type="range"]),
 .cd-button-sfx textarea,
 .cd-button-sfx select {
   width: 100%;
@@ -101,6 +121,7 @@
   display: grid;
   align-content: start;
   gap: 8px;
+  flex: 1 1 auto;
   min-height: 0;
   overflow: auto;
   padding-right: 4px;
@@ -156,4 +177,27 @@
 .cd-sfx-row__actions {
   display: inline-flex;
   gap: 4px;
+}
+
+@container (max-width: 620px) {
+  .cd-button-sfx__head {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .cd-button-sfx__actions {
+    justify-content: flex-start;
+  }
+
+  .cd-button-sfx__global {
+    grid-template-columns: 1fr;
+  }
+
+  .cd-sfx-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .cd-sfx-row__label {
+    grid-column: 1 / -1;
+  }
 }

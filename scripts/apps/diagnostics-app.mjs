@@ -15,6 +15,7 @@ let diagnosticsAppInstance = null;
 
 export class DiagnosticsApp extends HandlebarsApplicationMixin(ApplicationV2) {
   #renderTimer = null;
+  #savedScrollTop = null;
 
   static DEFAULT_OPTIONS = {
     id: "cassette-deck-diagnostics",
@@ -22,6 +23,7 @@ export class DiagnosticsApp extends HandlebarsApplicationMixin(ApplicationV2) {
     tag: "section",
     window: {
       frame: true,
+      resizable: true,
       title: "Cassette Deck: диагностика",
       icon: "fa-solid fa-stethoscope"
     },
@@ -50,6 +52,10 @@ export class DiagnosticsApp extends HandlebarsApplicationMixin(ApplicationV2) {
     if (this.#renderTimer !== null) {
       window.clearTimeout(this.#renderTimer);
       this.#renderTimer = null;
+    }
+    const scroller = this.element?.querySelector?.(".cd-diagnostics");
+    if (scroller && Number.isFinite(Number(scroller.scrollTop))) {
+      this.#savedScrollTop = Number(scroller.scrollTop);
     }
     return super.render(options);
   }
@@ -84,6 +90,7 @@ export class DiagnosticsApp extends HandlebarsApplicationMixin(ApplicationV2) {
       cassetteTitle: summary.selected?.cassetteTitle ?? "—",
       trackTitle: summary.selected?.trackTitle ?? "—",
       trackPath: summary.selected?.trackPath ?? "",
+      hasTrackPath: Boolean(summary.selected?.trackPath),
       autoplayBlocked: summary.autoplayBlocked ? "да" : "нет",
       audioPlaying: runtime.playing ? "да" : "нет",
       audioCurrentTime: this.#formatSeconds(runtime.currentTime),
@@ -93,6 +100,7 @@ export class DiagnosticsApp extends HandlebarsApplicationMixin(ApplicationV2) {
       lastCommandSeq: command.seq ?? "—",
       lastCommandPlaybackSeq: command.playbackSeq ?? "—",
       lastCommandId: command.commandId ?? "—",
+      hasLastCommandId: Boolean(command.commandId),
       preloadStrategy: summary.preload?.strategy ?? "—",
       preloadCache: `${summary.preload?.cacheSize ?? 0}/${summary.preload?.maxEntries ?? 0}`,
       preloadReady: summary.preload?.ready ?? 0,
@@ -104,9 +112,11 @@ export class DiagnosticsApp extends HandlebarsApplicationMixin(ApplicationV2) {
       preloadLastWarmDuration: this.#formatMilliseconds(summary.preload?.lastWarmSummary?.durationMs),
       preloadStats: summary.preload?.stats ?? {},
       syncStatus: summary.sync ?? {},
+      syncActiveLabel: summary.sync?.active ? "да" : "нет",
       libraryCassetteCount: summary.library?.cassetteCount ?? 0,
       libraryTrackCount: summary.library?.trackCount ?? 0,
       libraryIssueCount: libraryInspection.issueCount ?? 0,
+      libraryRawSizeLabel: this.#formatBytes(summary.library?.rawSizeBytes),
       libraryIssues: (libraryInspection.issues ?? []).slice(0, 12),
       qaChecks: summary.qa?.checks ?? [],
       qaCounts: summary.qa?.counts ?? {},
@@ -119,6 +129,11 @@ export class DiagnosticsApp extends HandlebarsApplicationMixin(ApplicationV2) {
     await super._onRender(context, options);
     this.element.removeEventListener("click", this.#onActionClick);
     this.element.addEventListener("click", this.#onActionClick);
+    if (this.#savedScrollTop !== null) {
+      const scroller = this.element?.querySelector?.(".cd-diagnostics");
+      if (scroller) scroller.scrollTop = this.#savedScrollTop;
+      this.#savedScrollTop = null;
+    }
   }
 
   #onActionClick = async (event) => {
@@ -131,23 +146,25 @@ export class DiagnosticsApp extends HandlebarsApplicationMixin(ApplicationV2) {
     try {
       switch (action) {
         case "refresh":
-          return this.render({ force: true });
+          return await this.render({ force: true });
         case "export-diagnostics":
           exportDiagnostics();
           ui.notifications.info("Cassette Deck: диагностика экспортирована.");
           return;
+        case "copy-text":
+          return await this.#copyText(target.dataset.copyValue, target.dataset.copyLabel);
         case "reset-local-audio":
           await resetLocalAudio();
           ui.notifications.info("Cassette Deck: локальный аудиодвижок сброшен.");
-          return this.render({ force: true });
+          return await this.render({ force: true });
         case "clear-preload":
           PreloadService.clear();
           ui.notifications.info("Cassette Deck: preload cache очищен.");
-          return this.render({ force: true });
+          return await this.render({ force: true });
         case "reset-deck":
-          return this.#confirmAndResetDeck();
+          return await this.#confirmAndResetDeck();
         case "repair-library":
-          return this.#confirmAndRepairLibrary();
+          return await this.#confirmAndRepairLibrary();
         default:
           logger.warn(`Unknown diagnostics action: ${action}`);
       }
@@ -156,6 +173,18 @@ export class DiagnosticsApp extends HandlebarsApplicationMixin(ApplicationV2) {
       ui.notifications.error(`Cassette Deck: ${error?.message ?? "ошибка диагностики"}`);
     }
   };
+
+  async #copyText(value, label = "значение") {
+    const text = String(value ?? "").trim();
+    if (!text || text === "—") return;
+    const clipboard = globalThis.navigator?.clipboard;
+    if (typeof clipboard?.writeText !== "function") {
+      ui.notifications.warn("Cassette Deck: буфер обмена недоступен в этом браузере.");
+      return;
+    }
+    await clipboard.writeText(text);
+    ui.notifications.info(`Cassette Deck: ${label || "значение"} скопировано.`);
+  }
 
   async #confirmAndResetDeck() {
     const confirmed = await this.#confirm({
@@ -221,6 +250,14 @@ export class DiagnosticsApp extends HandlebarsApplicationMixin(ApplicationV2) {
     const number = Number(value);
     if (!Number.isFinite(number) || number < 0) return "—";
     return `${number.toFixed(2)} сек.`;
+  }
+
+  #formatBytes(value) {
+    const number = Number(value);
+    if (!Number.isFinite(number) || number < 0) return "—";
+    if (number < 1024) return `${Math.round(number)} Б`;
+    if (number < 1024 * 1024) return `${(number / 1024).toFixed(1)} КБ`;
+    return `${(number / (1024 * 1024)).toFixed(2)} МБ`;
   }
 }
 

@@ -64,8 +64,28 @@
         <dt>action</dt><dd>{{lastCommandAction}}</dd>
         <dt>seq</dt><dd>{{lastCommandSeq}}</dd>
         <dt>playback seq</dt><dd>{{lastCommandPlaybackSeq}}</dd>
-        <dt>commandId</dt><dd><code>{{lastCommandId}}</code></dd>
-        <dt>path</dt><dd><code>{{trackPath}}</code></dd>
+        <dt>commandId</dt>
+        <dd>
+          <div class="cd-diag-copy-row">
+            <code title="{{lastCommandId}}">{{lastCommandId}}</code>
+            {{#if hasLastCommandId}}
+              <button type="button" class="cd-diag-copy-btn" data-action="copy-text" data-copy-value="{{lastCommandId}}" data-copy-label="commandId" title="Скопировать commandId" aria-label="Скопировать commandId">
+                <i class="fa-solid fa-copy"></i>
+              </button>
+            {{/if}}
+          </div>
+        </dd>
+        <dt>path</dt>
+        <dd>
+          <div class="cd-diag-copy-row">
+            <code title="{{trackPath}}">{{#if hasTrackPath}}{{trackPath}}{{else}}—{{/if}}</code>
+            {{#if hasTrackPath}}
+              <button type="button" class="cd-diag-copy-btn" data-action="copy-text" data-copy-value="{{trackPath}}" data-copy-label="путь" title="Скопировать путь" aria-label="Скопировать путь">
+                <i class="fa-solid fa-copy"></i>
+              </button>
+            {{/if}}
+          </div>
+        </dd>
       </dl>
     </article>
 
@@ -98,7 +118,7 @@
     <article class="cd-diag-card">
       <h3>Sync</h3>
       <dl>
-        <dt>active</dt><dd>{{summary.sync.active}}</dd>
+        <dt>active</dt><dd>{{syncActiveLabel}}</dd>
         <dt>interval</dt><dd>{{summary.sync.intervalSeconds}} сек.</dd>
         <dt>last pulse</dt><dd>{{lastPulseAt}}</dd>
       </dl>
@@ -110,6 +130,7 @@
         <dt>кассеты</dt><dd>{{libraryCassetteCount}}</dd>
         <dt>дорожки</dt><dd>{{libraryTrackCount}}</dd>
         <dt>проблемы</dt><dd>{{libraryIssueCount}}</dd>
+        <dt>размер JSON</dt><dd>{{libraryRawSizeLabel}}</dd>
       </dl>
     </article>
   </section>

@@ -137,3 +137,75 @@
   background: rgba(217, 164, 65, 0.12);
   color: #ffe4b5;
 }
+
+.cassette-deck .cd-text-button.is-dirty {
+  border-color: rgba(242, 196, 94, 0.95);
+  box-shadow: 0 0 0 1px rgba(242, 196, 94, 0.35);
+}
+
+.cassette-deck .cd-dirty-badge {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #f5c85c;
+  flex: 0 0 auto;
+}
+
+.cassette-deck .cd-check-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  align-self: end;
+}
+
+.cassette-deck .cd-check-field--inline {
+  align-self: center;
+  min-height: 30px;
+}
+
+.cassette-deck .cd-check-field input[type="checkbox"] {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+}
+
+.cassette-deck .cd-check-field span {
+  color: var(--cd-text);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: normal;
+  line-height: 1.2;
+  text-transform: none;
+}
+
+.cassette-deck .cd-input-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 32px;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cassette-deck .cd-external-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 11px;
+  border: 1px solid rgba(217, 164, 65, 0.58);
+  border-radius: 9px;
+  background: rgba(217, 164, 65, 0.14);
+  color: #ffe8c2;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.cassette-deck .cd-external-banner__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}

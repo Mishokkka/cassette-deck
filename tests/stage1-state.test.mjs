@@ -159,7 +159,7 @@ test("effectsEnabled and fadeMs register as restricted world settings with hooks
 
     effectsDef.onChange();
     sfxDef.onChange();
-    assert.deepEqual(emitted, [[HOOKS.effectsEnabledChanged]]);
+    assert.deepEqual(emitted, [[HOOKS.effectsEnabledChanged], [HOOKS.transportSfxChanged]]);
     assert.equal(invalidated, 1);
   } finally {
     globalThis.Hooks = prevHooks;

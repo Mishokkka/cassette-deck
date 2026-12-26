@@ -8,11 +8,21 @@
       <button type="button" class="cd-text-button cd-text-button--danger" data-action="reset-sfx">
         <i class="fa-solid fa-rotate-left"></i> Сбросить
       </button>
-      <button type="button" class="cd-text-button cd-text-button--primary" data-action="save-sfx">
+      <button type="button" class="cd-text-button cd-text-button--primary {{#if isDirty}}is-dirty{{/if}}" data-action="save-sfx">
         <i class="fa-solid fa-floppy-disk"></i> Сохранить
+        <span class="cd-dirty-badge" data-cd-dirty-badge {{#unless isDirty}}hidden{{/unless}}>•</span>
       </button>
     </div>
   </header>
+
+  <section class="cd-external-banner" role="alert" data-cd-sfx-external-banner {{#unless hasExternalChange}}hidden{{/unless}}>
+    <span>Настройки звуков кнопок были изменены в другом окне. Несохранённые изменения сохранены в форме.</span>
+    <div class="cd-external-banner__actions">
+      <button type="button" class="cd-text-button" data-action="reload-sfx">
+        <i class="fa-solid fa-rotate-right"></i> Перезагрузить
+      </button>
+    </div>
+  </section>
 
   <section class="cd-button-sfx__global">
     <label class="cd-check-field cd-check-field--inline">
@@ -25,11 +35,14 @@
       <span>Синтетический щелчок, если файл не выбран</span>
     </label>
 
-    <label class="cd-field cd-field--small">
-      <span>Громкость</span>
-      <input type="number" name="volume" value="{{volume}}" min="0" max="100" step="1">
+    <div class="cd-field cd-field--small">
+      <label class="cd-button-sfx__volume-label" for="cd-sfx-volume-number">Громкость</label>
+      <div class="cd-volume-control">
+        <input type="range" min="0" max="100" step="1" value="{{volume}}" data-sfx-volume-range aria-label="Ползунок громкости звуков кнопок">
+        <input id="cd-sfx-volume-number" type="number" name="volume" value="{{volume}}" min="0" max="100" step="1" data-sfx-volume-number>
+      </div>
       <small>0–100%</small>
-    </label>
+    </div>
   </section>
 
   <section class="cd-button-sfx__list">
@@ -41,12 +54,12 @@
         </div>
         <div class="cd-sfx-row__input">
           <div class="cd-input-row">
-            <input type="text" name="sfx.{{id}}" value="{{path}}" data-sfx-path autocomplete="off" aria-labelledby="cd-sfx-label-{{id}}" placeholder="modules/cassette-deck/assets/sfx/{{id}}.ogg">
+            <input type="text" name="sfx.{{id}}" value="{{path}}" data-sfx-path autocomplete="off" aria-labelledby="cd-sfx-label-{{id}}" aria-invalid="{{#if pathIsInvalid}}true{{else}}false{{/if}}" {{#if pathIsInvalid}}aria-describedby="cd-sfx-warning-{{id}}"{{/if}} placeholder="modules/cassette-deck/assets/sfx/{{id}}.ogg">
             <button type="button" class="cd-icon-button" data-action="browse-sfx" title="Выбрать аудио" aria-label="Выбрать аудио для {{label}}">
               <i class="fa-solid fa-folder-open"></i>
             </button>
           </div>
-          <small class="cd-sfx-row__warning" data-sfx-warning {{#unless pathIsInvalid}}hidden{{/unless}}>Небезопасный путь или неподдержиемое расширение.</small>
+          <small class="cd-sfx-row__warning" id="cd-sfx-warning-{{id}}" data-sfx-warning {{#unless pathIsInvalid}}hidden{{/unless}}>Небезопасный путь или неподдержиемое расширение.</small>
         </div>
         <div class="cd-sfx-row__actions">
           <button type="button" class="cd-mini-button" data-action="test-sfx" data-sfx-action="{{id}}" title="Проверить" aria-label="Проверить {{label}}">
