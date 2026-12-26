@@ -349,6 +349,9 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
     input?.setAttribute?.("aria-invalid", String(invalid));
     const warning = row.querySelector?.("[data-track-warning]");
     if (warning) warning.hidden = !invalid;
+    const warningId = warning?.id || warning?.getAttribute?.("id") || (row.dataset?.trackId ? `cd-track-warning-${row.dataset.trackId}` : "");
+    if (invalid && warningId) input?.setAttribute?.("aria-describedby", warningId);
+    else input?.removeAttribute?.("aria-describedby");
   }
 
   #captureUiState(focusTarget = null) {

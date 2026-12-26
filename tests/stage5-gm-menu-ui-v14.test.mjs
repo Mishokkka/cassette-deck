@@ -101,6 +101,13 @@ function createEl(tag = "DIV", { attrs = {}, dataset = {}, value = "", name = ""
         el.dataset[camel] = String(val);
       }
     },
+    removeAttribute(key) {
+      attrMap.delete(key);
+      if (key.startsWith("data-")) {
+        const camel = key.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        delete el.dataset[camel];
+      }
+    },
     matches(sel) { return matchesSelector(el, sel); },
     closest(sel) {
       let cur = el;
@@ -399,7 +406,7 @@ const { CassetteLibraryApp, openLibraryApp } = await import("../scripts/apps/cas
 const { EffectsService } = await import("../scripts/services/effects-service.mjs");
 const { PreloadService } = await import("../scripts/services/preload-service.mjs");
 const { getDiagnosticsSummary } = await import("../scripts/services/diagnostics-service.mjs");
-const { invalidateLibraryCache } = await import("../scripts/services/library-service.mjs");
+const { invalidateLibraryCache, readLibrary } = await import("../scripts/services/library-service.mjs");
 const { PERMISSION_DEFINITIONS } = await import("../scripts/core/permissions.mjs");
 
 // ---------------- TESTS ----------------
@@ -499,6 +506,15 @@ test("§5.1 & §5.2: DiagnosticsApp preserves scrollTop across refresh, exposes 
   assert.equal(typeof summary.library.rawSizeBytes, "number");
   assert.ok(summary.library.rawSizeBytes > 50);
 
+  // UTF-8 byte measurement accounts for multibyte Cyrillic characters accurately
+  settingsStore.library.cassettes[0].title = "Новая кассета";
+  invalidateLibraryCache();
+  const utf8Summary = getDiagnosticsSummary();
+  const serialized = JSON.stringify(readLibrary());
+  const expectedUtf8Bytes = new TextEncoder().encode(serialized).length;
+  assert.equal(utf8Summary.library.rawSizeBytes, expectedUtf8Bytes);
+  assert.ok(utf8Summary.library.rawSizeBytes > serialized.length);
+
   const app = new DiagnosticsApp();
   let scroller;
   const origRender = BaseAppV2.prototype.render;
@@ -576,6 +592,7 @@ test("§5.2: CassettePermissionsApp presets are draft-only, sync inheritance/ove
     const banner = wrap.append(createEl("SECTION", { attrs: { "data-cd-permissions-external-banner": "" } }));
     banner.hidden = !context.hasExternalChange;
     const reloadBtn = banner.append(createEl("BUTTON", { attrs: { "data-action": "reload-permissions" } }));
+    const resetBtn = wrap.append(createEl("BUTTON", { attrs: { "data-action": "reset-permissions" } }));
 
     const rowMap = new Map();
     for (const rowData of context.rows) {
@@ -597,7 +614,7 @@ test("§5.2: CassettePermissionsApp presets are draft-only, sync inheritance/ove
       const presetSelect = tr.append(createEl("SELECT", { attrs: { "data-action-preset": "" }, value: "" }));
       rowMap.set(rowData.id, { tr, checks, presetSelect });
     }
-    return { root, saveBtn, dirtyBadge, banner, reloadBtn, rowMap };
+    return { root, saveBtn, resetBtn, dirtyBadge, banner, reloadBtn, rowMap };
   }
 
   let dom;
@@ -672,8 +689,38 @@ test("§5.2: CassettePermissionsApp presets are draft-only, sync inheritance/ove
     // 6. Clean external update re-renders automatically
     const rendersBeforeCleanExternal = renderCount;
     Hooks.callAll(HOOKS.permissionsChanged);
+    await new Promise((r) => setImmediate(r));
     assert.equal(renderCount, rendersBeforeCleanExternal + 1);
 
+    // 7. External change arriving during a FAILED save is buffered and replayed onto the form (shows banner!)
+    dom.rowMap.get("p2").presetSelect.value = "viewer";
+    await dom.rowMap.get("p2").presetSelect.dispatch("change", { bubbles: true });
+    let rejectSave;
+    game.settings.set = async () => new Promise((_, reject) => { rejectSave = () => reject(new Error("Save failed")); });
+    const failingSave = dom.root.dispatch("click", { target: dom.saveBtn });
+    Hooks.callAll(HOOKS.permissionsChanged);
+    assert.equal(dom.banner.hidden, true);
+    rejectSave();
+    await failingSave;
+    await new Promise((r) => setImmediate(r));
+    assert.equal(dom.banner.hidden, false);
+
+    // 8. Edits made while await resetPermissions() is in flight are NOT wiped when reset resolves
+    let resolveReset;
+    game.settings.set = async (...args) => new Promise((resolve) => { resolveReset = () => resolve(origSet(...args)); });
+    confirmAnswer = true;
+    const rendersBeforeReset = renderCount;
+    const pendingReset = dom.root.dispatch("click", { target: dom.resetBtn });
+    await new Promise((r) => setImmediate(r));
+    dom.rowMap.get("p1").presetSelect.value = "controller";
+    await dom.rowMap.get("p1").presetSelect.dispatch("change", { bubbles: true });
+    resolveReset();
+    await pendingReset;
+    assert.equal(renderCount, rendersBeforeReset);
+    assert.equal(dom.saveBtn.classList.contains("is-dirty"), true);
+    assert.equal(dom.rowMap.get("p1").checks.get("stop").input.checked, true);
+
+    confirmAnswer = true;
     await app.close();
   } finally {
     CassettePermissionsApp.prototype.render = origRender;
@@ -709,7 +756,11 @@ test("§5.2: CassetteButtonSfxApp confirms reset, syncs volume slider & aria-inv
         type: "text",
         name: `sfx.${action.id}`,
         value: action.path,
-        attrs: { "data-sfx-path": "", "aria-invalid": String(Boolean(action.pathIsInvalid)), "aria-describedby": `cd-sfx-warning-${action.id}` }
+        attrs: {
+          "data-sfx-path": "",
+          "aria-invalid": String(Boolean(action.pathIsInvalid)),
+          ...(action.pathIsInvalid ? { "aria-describedby": `cd-sfx-warning-${action.id}` } : {})
+        }
       }));
       const warning = row.append(createEl("SMALL", { attrs: { "data-sfx-warning": "", id: `cd-sfx-warning-${action.id}` } }));
       warning.hidden = !action.pathIsInvalid;
@@ -743,18 +794,21 @@ test("§5.2: CassetteButtonSfxApp confirms reset, syncs volume slider & aria-inv
     assert.equal(dom.saveBtn.classList.contains("is-dirty"), true);
     assert.equal(dom.dirtyBadge.hidden, false);
 
-    // 2. Live invalid path sets aria-invalid="true" & reveals warning, then clears on valid path
+    // 2. Live invalid path sets aria-invalid="true" & aria-describedby + reveals warning, then removes aria-describedby on valid path
     const playRow = dom.rows.get("play");
+    assert.equal(playRow.input.getAttribute("aria-describedby"), null);
     playRow.input.value = "../bad.ogg";
     await playRow.input.dispatch("input", { bubbles: true });
     assert.equal(playRow.row.classList.contains("is-invalid"), true);
     assert.equal(playRow.input.getAttribute("aria-invalid"), "true");
+    assert.equal(playRow.input.getAttribute("aria-describedby"), "cd-sfx-warning-play");
     assert.equal(playRow.warning.hidden, false);
 
     playRow.input.value = "modules/cassette-deck/assets/sfx/play.ogg";
     await playRow.input.dispatch("input", { bubbles: true });
     assert.equal(playRow.row.classList.contains("is-invalid"), false);
     assert.equal(playRow.input.getAttribute("aria-invalid"), "false");
+    assert.equal(playRow.input.getAttribute("aria-describedby"), null);
     assert.equal(playRow.warning.hidden, true);
 
     // 3. Reset requires confirmation and discloses re-enabling button sounds
@@ -800,6 +854,40 @@ test("§5.2: CassetteButtonSfxApp confirms reset, syncs volume slider & aria-inv
     assert.equal(settingsStore.deckClickSfx, true);
     assert.equal(dom.saveBtn.classList.contains("is-dirty"), false);
 
+    // 8. External transportSfxChanged during FAILED save is buffered and replayed (reveals banner)
+    const origSet = game.settings.set;
+    try {
+      dom.volRange.value = "55";
+      await dom.volRange.dispatch("input", { bubbles: true });
+      let rejectSfx;
+      game.settings.set = async () => new Promise((_, reject) => { rejectSfx = () => reject(new Error("SFX write failed")); });
+      const failingSave = dom.root.dispatch("click", { target: dom.saveBtn });
+      Hooks.callAll(HOOKS.transportSfxChanged);
+      assert.equal(dom.banner.hidden, true);
+      rejectSfx();
+      await failingSave;
+      await new Promise((r) => setImmediate(r));
+      assert.equal(dom.banner.hidden, false);
+
+      // 9. Edits made while await reset is in flight are preserved
+      let resolveReset;
+      game.settings.set = async (...args) => new Promise((resolve) => { resolveReset = () => resolve(origSet(...args)); });
+      confirmAnswer = true;
+      const rendersBeforeReset = renderCount;
+      const pendingReset = dom.root.dispatch("click", { target: dom.resetBtn });
+      await new Promise((r) => setImmediate(r));
+      dom.volRange.value = "92";
+      await dom.volRange.dispatch("input", { bubbles: true });
+      resolveReset();
+      await pendingReset;
+      assert.equal(renderCount, rendersBeforeReset);
+      assert.equal(dom.saveBtn.classList.contains("is-dirty"), true);
+      assert.equal(dom.volNumber.value, "92");
+    } finally {
+      game.settings.set = origSet;
+    }
+
+    confirmAnswer = true;
     await app.close();
   } finally {
     EffectsService.playTransportClick = origPlayClick;
@@ -892,12 +980,14 @@ test("§5.2: CassetteLibraryApp filters sidebar without dirtying, validates trac
     assert.equal(dom.saveBtn.classList.contains("is-dirty"), false);
     assert.equal(dom.dirtyBadge.hidden, true);
 
-    // 4. Live track path validation updates .is-invalid, aria-invalid, and [data-track-warning] + marks dirty
+    // 4. Live track path validation updates .is-invalid, aria-invalid, aria-describedby, and [data-track-warning] + marks dirty
     const row1 = dom.rows.get("t1");
+    assert.equal(row1.tPath.getAttribute("aria-describedby"), null);
     row1.tPath.value = "https://remote.example/bad.mp3";
     await row1.tPath.dispatch("input", { bubbles: true });
     assert.equal(row1.row.classList.contains("is-invalid"), true);
     assert.equal(row1.tPath.getAttribute("aria-invalid"), "true");
+    assert.equal(row1.tPath.getAttribute("aria-describedby"), "cd-track-warning-t1");
     assert.equal(row1.tWarning.hidden, false);
     assert.equal(dom.saveBtn.classList.contains("is-dirty"), true);
     assert.equal(dom.dirtyBadge.hidden, false);
@@ -906,6 +996,7 @@ test("§5.2: CassetteLibraryApp filters sidebar without dirtying, validates trac
     await row1.tPath.dispatch("input", { bubbles: true });
     assert.equal(row1.row.classList.contains("is-invalid"), false);
     assert.equal(row1.tPath.getAttribute("aria-invalid"), "false");
+    assert.equal(row1.tPath.getAttribute("aria-describedby"), null);
     assert.equal(row1.tWarning.hidden, true);
 
     // 5. Scroll & focus restoration across local track add and move, preserving sidebar filter
@@ -979,14 +1070,16 @@ test("§5.1–§5.3: CSS container queries, bounded scroll, shared primitives, t
 
   const sfxHbs = fs.readFileSync(path.resolve("templates/gm/button-sfx.hbs"), "utf8");
   assert.match(sfxHbs, /data-sfx-volume-range/);
+  assert.match(sfxHbs, /for="cd-sfx-volume-number"/);
+  assert.match(sfxHbs, /id="cd-sfx-volume-number"/);
   assert.match(sfxHbs, /aria-invalid=/);
-  assert.match(sfxHbs, /aria-describedby="cd-sfx-warning-/);
+  assert.match(sfxHbs, /\{\{#if pathIsInvalid\}\}aria-describedby="cd-sfx-warning-\{\{id\}\}"\{\{\/if\}\}/);
 
   const libHbs = fs.readFileSync(path.resolve("templates/gm/library.hbs"), "utf8");
   assert.match(libHbs, /data-cd-library-filter/);
   assert.match(libHbs, /ogg,\s*oga,\s*mp3,\s*wav,\s*flac,\s*webm,\s*m4a,\s*aac/);
   assert.match(libHbs, /data-track-warning/);
-  assert.match(libHbs, /aria-describedby="cd-track-warning-/);
+  assert.match(libHbs, /\{\{#if pathIsInvalid\}\}aria-describedby="cd-track-warning-\{\{id\}\}"\{\{\/if\}\}/);
   assert.match(libHbs, /cd-track-duration/);
 
   const diagHbs = fs.readFileSync(path.resolve("templates/gm/diagnostics.hbs"), "utf8");

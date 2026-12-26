@@ -42,6 +42,7 @@ export class CassettePermissionsApp extends HandlebarsApplicationMixin(Applicati
   #dirty = false;
   #editGeneration = 0;
   #externalChangePending = false;
+  #missedExternalChange = false;
   #closingApproved = false;
   #writeInFlight = false;
   #disposed = false;
@@ -105,7 +106,11 @@ export class CassettePermissionsApp extends HandlebarsApplicationMixin(Applicati
   }
 
   handleExternalChange() {
-    if (!this.#isAlive() || this.#writeInFlight) return;
+    if (!this.#isAlive()) return;
+    if (this.#writeInFlight) {
+      this.#missedExternalChange = true;
+      return;
+    }
     if (this.#dirty) {
       this.#externalChangePending = true;
       const banner = this.element?.querySelector?.("[data-cd-permissions-external-banner]");
@@ -254,15 +259,25 @@ export class CassettePermissionsApp extends HandlebarsApplicationMixin(Applicati
 
     const permissions = this.#collectPermissionsFromForm();
     const submitGeneration = this.#editGeneration;
+    let succeeded = false;
+    this.#missedExternalChange = false;
     this.#writeInFlight = true;
     try {
       await savePermissions(permissions);
+      succeeded = true;
       if (submitGeneration === this.#editGeneration) {
         this.#dirty = false;
         this.#externalChangePending = false;
       }
     } finally {
       this.#writeInFlight = false;
+      const missed = this.#missedExternalChange;
+      this.#missedExternalChange = false;
+      if (!succeeded && missed && this.#isAlive()) {
+        queueMicrotask(() => {
+          if (this.#isAlive()) this.handleExternalChange();
+        });
+      }
     }
     if (!silent) ui.notifications.info("Cassette Deck: права сохранены.");
     if (this.#isAlive() && submitGeneration === this.#editGeneration) await this.render({ force: true });
@@ -285,16 +300,29 @@ export class CassettePermissionsApp extends HandlebarsApplicationMixin(Applicati
 
     if (!confirmed || !this.#isAlive() || this.#writeInFlight) return false;
 
+    const submitGeneration = this.#editGeneration;
+    let succeeded = false;
+    this.#missedExternalChange = false;
     this.#writeInFlight = true;
     try {
       await resetPermissions();
-      this.#dirty = false;
-      this.#externalChangePending = false;
+      succeeded = true;
+      if (submitGeneration === this.#editGeneration) {
+        this.#dirty = false;
+        this.#externalChangePending = false;
+      }
     } finally {
       this.#writeInFlight = false;
+      const missed = this.#missedExternalChange;
+      this.#missedExternalChange = false;
+      if (!succeeded && missed && this.#isAlive()) {
+        queueMicrotask(() => {
+          if (this.#isAlive()) this.handleExternalChange();
+        });
+      }
     }
     ui.notifications.info("Cassette Deck: права сброшены.");
-    if (this.#isAlive()) await this.render({ force: true });
+    if (this.#isAlive() && submitGeneration === this.#editGeneration) await this.render({ force: true });
     return true;
   }
 
@@ -389,6 +417,7 @@ export class CassettePermissionsApp extends HandlebarsApplicationMixin(Applicati
 
   async _preClose(options) {
     this.#disposed = true;
+    this.#missedExternalChange = false;
     this.element?.removeEventListener?.("click", this.#onActionClick);
     this.element?.removeEventListener?.("change", this.#onPermissionChange);
     this.element?.removeEventListener?.("keydown", this.#onKeyDown);

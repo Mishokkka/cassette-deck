@@ -35,14 +35,14 @@
       <span>Синтетический щелчок, если файл не выбран</span>
     </label>
 
-    <label class="cd-field cd-field--small">
-      <span>Громкость</span>
+    <div class="cd-field cd-field--small">
+      <label class="cd-button-sfx__volume-label" for="cd-sfx-volume-number">Громкость</label>
       <div class="cd-volume-control">
         <input type="range" min="0" max="100" step="1" value="{{volume}}" data-sfx-volume-range aria-label="Ползунок громкости звуков кнопок">
-        <input type="number" name="volume" value="{{volume}}" min="0" max="100" step="1" data-sfx-volume-number>
+        <input id="cd-sfx-volume-number" type="number" name="volume" value="{{volume}}" min="0" max="100" step="1" data-sfx-volume-number>
       </div>
       <small>0–100%</small>
-    </label>
+    </div>
   </section>
 
   <section class="cd-button-sfx__list">
@@ -54,7 +54,7 @@
         </div>
         <div class="cd-sfx-row__input">
           <div class="cd-input-row">
-            <input type="text" name="sfx.{{id}}" value="{{path}}" data-sfx-path autocomplete="off" aria-labelledby="cd-sfx-label-{{id}}" aria-invalid="{{#if pathIsInvalid}}true{{else}}false{{/if}}" aria-describedby="cd-sfx-warning-{{id}}" placeholder="modules/cassette-deck/assets/sfx/{{id}}.ogg">
+            <input type="text" name="sfx.{{id}}" value="{{path}}" data-sfx-path autocomplete="off" aria-labelledby="cd-sfx-label-{{id}}" aria-invalid="{{#if pathIsInvalid}}true{{else}}false{{/if}}" {{#if pathIsInvalid}}aria-describedby="cd-sfx-warning-{{id}}"{{/if}} placeholder="modules/cassette-deck/assets/sfx/{{id}}.ogg">
             <button type="button" class="cd-icon-button" data-action="browse-sfx" title="Выбрать аудио" aria-label="Выбрать аудио для {{label}}">
               <i class="fa-solid fa-folder-open"></i>
             </button>

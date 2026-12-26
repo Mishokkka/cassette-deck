@@ -58,6 +58,14 @@
   align-items: end;
 }
 
+.cd-button-sfx__volume-label {
+  color: var(--cd-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
 .cd-volume-control {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 68px;

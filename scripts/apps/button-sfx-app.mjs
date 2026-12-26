@@ -35,6 +35,7 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
   #dirty = false;
   #editGeneration = 0;
   #externalChangePending = false;
+  #missedExternalChange = false;
   #closingApproved = false;
   #disposed = false;
 
@@ -81,7 +82,11 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
   }
 
   handleExternalChange() {
-    if (!this.#isAlive() || this.#writeInFlight) return;
+    if (!this.#isAlive()) return;
+    if (this.#writeInFlight) {
+      this.#missedExternalChange = true;
+      return;
+    }
     if (this.#dirty) {
       this.#externalChangePending = true;
       const banner = this.element?.querySelector?.("[data-cd-sfx-external-banner]");
@@ -112,6 +117,9 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
     if (warning) warning.hidden = !isInvalid;
     const input = row.querySelector?.("[data-sfx-path]") ?? row.querySelector?.("input[name^='sfx.']");
     input?.setAttribute?.("aria-invalid", String(isInvalid));
+    const warningId = warning?.id || warning?.getAttribute?.("id") || (row.dataset?.sfxAction ? `cd-sfx-warning-${row.dataset.sfxAction}` : "");
+    if (isInvalid && warningId) input?.setAttribute?.("aria-describedby", warningId);
+    else input?.removeAttribute?.("aria-describedby");
   }
 
   #onKeyDown = (event) => {
@@ -176,15 +184,18 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
 
   async #persistSettings({ enabled, transportSfx }) {
     if (this.#writeInFlight) return { ok: false, skipped: true };
+    this.#missedExternalChange = false;
     this.#writeInFlight = true;
     const prevEnabled = Boolean(getSetting(SETTINGS.deckClickSfx));
     let pathsWritten = false;
+    let succeeded = false;
     try {
       await setSetting(SETTINGS.transportSfx, transportSfx);
       pathsWritten = true;
       if (enabled !== prevEnabled) {
         await setSetting(SETTINGS.deckClickSfx, enabled);
       }
+      succeeded = true;
       return { ok: true };
     } catch (error) {
       if (pathsWritten) {
@@ -199,6 +210,13 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
       throw error;
     } finally {
       this.#writeInFlight = false;
+      const missed = this.#missedExternalChange;
+      this.#missedExternalChange = false;
+      if (!succeeded && missed && this.#isAlive()) {
+        queueMicrotask(() => {
+          if (this.#isAlive()) this.handleExternalChange();
+        });
+      }
     }
   }
 
@@ -259,15 +277,18 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
       : globalThis.confirm(message);
     if (!confirmed || !this.#isAlive() || this.#writeInFlight) return false;
 
+    const submitGeneration = this.#editGeneration;
     const persisted = await this.#persistSettings({
       enabled: true,
       transportSfx: foundry.utils.deepClone(DEFAULT_TRANSPORT_SFX)
     });
     if (!persisted.ok) return false;
-    this.#dirty = false;
-    this.#externalChangePending = false;
+    if (submitGeneration === this.#editGeneration) {
+      this.#dirty = false;
+      this.#externalChangePending = false;
+    }
     ui.notifications.info("Cassette Deck: звуки кнопок сброшены.");
-    if (this.#isAlive()) await this.render({ force: true });
+    if (this.#isAlive() && submitGeneration === this.#editGeneration) await this.render({ force: true });
     return true;
   }
 
@@ -362,6 +383,7 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
 
   async _preClose(options) {
     this.#disposed = true;
+    this.#missedExternalChange = false;
     this.element?.removeEventListener?.("click", this.#onActionClick);
     this.element?.removeEventListener?.("input", this.#onFormChange);
     this.element?.removeEventListener?.("change", this.#onFormChange);

@@ -221,7 +221,7 @@
                     <label class="cd-field">
                       <span>Файл</span>
                       <div class="cd-input-row">
-                        <input type="text" data-track-field="path" value="{{path}}" autocomplete="off" aria-invalid="{{#if pathIsInvalid}}true{{else}}false{{/if}}" aria-describedby="cd-track-warning-{{id}}" placeholder="worlds/my-world/audio/cassette.ogg">
+                        <input type="text" data-track-field="path" value="{{path}}" autocomplete="off" aria-invalid="{{#if pathIsInvalid}}true{{else}}false{{/if}}" {{#if pathIsInvalid}}aria-describedby="cd-track-warning-{{id}}"{{/if}} placeholder="worlds/my-world/audio/cassette.ogg">
                         <button type="button" class="cd-icon-button" data-action="browse-audio" title="Выбрать аудио" aria-label="Выбрать аудио для «{{title}}»">
                           <i class="fa-solid fa-folder-open"></i>
                         </button>
