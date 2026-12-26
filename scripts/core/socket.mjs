@@ -131,7 +131,7 @@ class CassetteSocketService {
 
   async writeLibrary(library, { expectedRevision = null } = {}) {
     const result = await this.#callAuthority(SOCKETS.gmWriteLibrary, { library, expectedRevision });
-    if (result?.ok === false) throw codedError(result.reason, result.code);
+    if (result?.ok === false) throw codedError(result.reason, result.code, result.details ?? {});
     return result;
   }
 

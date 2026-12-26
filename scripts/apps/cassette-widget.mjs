@@ -700,6 +700,52 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     this.#syncDomFromState();
   }
 
+  handlePermissionsChanged() {
+    this.#transcriptOpen = false;
+    if (this.#closing || !this.rendered || !this.element) return;
+    const root = this.element;
+    const state = this.#effectiveDeckState();
+    const cassette = state.cassetteId ? getCassetteById(state.cassetteId) : null;
+    const track = cassette?.tracks?.find?.(entry => entry.id === state.trackId) ?? null;
+    const canViewCassette = Boolean(cassette && (game.user?.isGM || isCassetteVisibleToUser(cassette, game.user)));
+    const transcriptText = canViewCassette ? String(track?.transcript ?? "").trim() : "";
+    const hasTranscript = Boolean(transcriptText);
+    this.#transcriptTrackKey = `${cassette?.id ?? ""}:${track?.id ?? ""}:${canViewCassette ? "1" : "0"}`;
+    const transcriptBtn = root.querySelector('[data-action="toggle-transcript"]');
+    if (transcriptBtn) {
+      transcriptBtn.hidden = !hasTranscript;
+      transcriptBtn.classList?.remove("is-active");
+      transcriptBtn.setAttribute?.("aria-expanded", "false");
+    }
+    const transcript = root.querySelector("[data-cd-transcript]");
+    if (transcript) {
+      transcript.textContent = "";
+      transcript.hidden = true;
+    }
+    const counter = root.querySelector("[data-cd-track-counter]");
+    if (counter) counter.textContent = canViewCassette ? formatTrackCounter(cassette, track) : "--/--";
+    const ticker = root.querySelector("[data-cd-ticker]");
+    if (ticker) {
+      const nextTicker = !cassette
+        ? "Кассета не выбрана"
+        : (canViewCassette ? (track?.title || cassette.title) : "Скрытая запись");
+      if (ticker.textContent !== nextTicker) ticker.textContent = nextTicker;
+      this.#updateTickerOverflow();
+    }
+    const label = root.querySelector("[data-cd-cassette-title-text]");
+    const title = cassetteLabelText(cassette, { visible: canViewCassette });
+    const font = cassetteLabelFontValue(cassette, { visible: canViewCassette });
+    if (label) {
+      label.dataset.cdOriginalText = label.textContent = title;
+      label.dataset.font = font;
+      if (font) label.parentElement?.style?.setProperty?.("--cd-cassette-label-font", font);
+      else label.parentElement?.style?.removeProperty?.("--cd-cassette-label-font");
+      const baseImg = root.querySelector(".cd-player-shell__cassette-base");
+      if (baseImg) baseImg.alt = title;
+      if (cassette) this.#fitCassetteTitle();
+    }
+  }
+
   #syncDomFromState() {
     if (this.#closing || !this.rendered || !this.element) return;
     const root = this.element;
@@ -708,6 +754,7 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     const widget = getWidgetState();
     const cassette = state.cassetteId ? getCassetteById(state.cassetteId) : null;
     const track = cassette?.tracks?.find?.(entry => entry.id === state.trackId) ?? null;
+    const canViewCassette = Boolean(cassette && (game.user?.isGM || isCassetteVisibleToUser(cassette, game.user)));
     const hidden = (selector, value) => {
       const node = root.querySelector(selector);
       if (node) node.hidden = Boolean(value);
@@ -722,8 +769,8 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     hidden(".cd-player-shell__cassette-layer", !cassette);
     hidden("[data-cd-cassette-title]", !cassette);
     const label = root.querySelector("[data-cd-cassette-title-text]");
-    const title = cassetteLabelText(cassette);
-    const font = cassetteLabelFontValue(cassette);
+    const title = cassetteLabelText(cassette, { visible: canViewCassette });
+    const font = cassetteLabelFontValue(cassette, { visible: canViewCassette });
     const labelChanged = Boolean(label && (label.dataset.cdOriginalText !== title || label.dataset.font !== font));
     if (label && (labelChanged || (cassette && titleWasHidden))) {
       label.dataset.cdOriginalText = label.textContent = title;
@@ -795,7 +842,6 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     const widgetRoot = root.matches?.("[data-cd-widget]") ? root : root.querySelector("[data-cd-widget]");
     widgetRoot?.classList.toggle("is-debug", debug);
     root.querySelector('[data-action="toggle-debug-overlay"]')?.classList.toggle("is-active", debug);
-    const canViewCassette = Boolean(cassette && (game.user?.isGM || isCassetteVisibleToUser(cassette, game.user)));
     const counter = root.querySelector("[data-cd-track-counter]");
     if (counter) counter.textContent = canViewCassette ? formatTrackCounter(cassette, track) : "--/--";
     const ticker = root.querySelector("[data-cd-ticker]");

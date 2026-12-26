@@ -54,16 +54,19 @@ export function buttonAsset(id, pressed = false) {
   return pressed ? entry.pressed : entry.normal;
 }
 
-export function cassetteLabelText(cassette = null) {
-  return cassette?.title || "Кассета не выбрана";
+export function cassetteLabelText(cassette = null, { visible = true } = {}) {
+  if (!cassette) return "Кассета не выбрана";
+  if (!visible) return "Скрытая запись";
+  return cassette.title || "Кассета не выбрана";
 }
 
-export function cassetteLabelFontStyle(cassette = null) {
-  const font = cassetteLabelFontValue(cassette);
+export function cassetteLabelFontStyle(cassette = null, { visible = true } = {}) {
+  const font = cassetteLabelFontValue(cassette, { visible });
   return font ? `--cd-cassette-label-font:${font};` : "";
 }
 
-export function cassetteLabelFontValue(cassette = null) {
+export function cassetteLabelFontValue(cassette = null, { visible = true } = {}) {
+  if (!visible) return "";
   const label = normalizeCassetteLabel(cassette?.label ?? {});
   const font = String(label.font || "").trim();
   if (!font) return "";
@@ -274,8 +277,8 @@ export async function buildWidgetContext({
       cassetteWheelRightStyle: buildWheelStyle(CASSETTE_WHEEL_POSITIONS.right),
       cassetteWheelClass: reelSpin.active ? `is-spinning ${reelSpin.fast ? "is-fast" : ""} ${reelSpin.direction === "backward" ? "is-backward" : "is-forward"}`.trim() : "",
       cassetteWheelDurationMs: reelSpin.durationMs,
-      cassetteTitleStyle: `${areaStyle(areas.cassetteTitle, canvas)}${cassetteLabelFontStyle(selectedCassette)}`,
-      cassetteLabelText: cassetteLabelText(selectedCassette),
+      cassetteTitleStyle: `${areaStyle(areas.cassetteTitle, canvas)}${cassetteLabelFontStyle(selectedCassette, { visible: canViewCassette })}`,
+      cassetteLabelText: cassetteLabelText(selectedCassette, { visible: canViewCassette }),
       lidClosedStyle: areaStyle(areas.lidClosed, canvas),
       lidOpenStyle: areaStyle(areas.lidOpen, canvas),
       playerAspect: `${canvas.width} / ${canvas.height}`,
@@ -286,8 +289,8 @@ export async function buildWidgetContext({
       calibrationZones: buildCalibrationZones(areas, canvas),
       overlayTools: buildOverlayTools({ isGM: game.user.isGM, calibrationMode, debugOverlay }),
       status: deckState.status,
-      cassetteTitle: selectedCassette?.title ?? "Кассета не выбрана",
-      trackTitle: selectedTrack?.title ?? "Нет активного трека",
+      cassetteTitle: cassetteLabelText(selectedCassette, { visible: canViewCassette }),
+      trackTitle: !selectedCassette ? "Нет активного трека" : (canViewCassette ? (selectedTrack?.title ?? "Нет активного трека") : "Скрытая запись"),
       trackCounter,
       tickerText,
       hasTranscript,

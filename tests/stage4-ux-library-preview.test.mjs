@@ -1528,3 +1528,428 @@ test("Audit r2: retro bar masks hidden cassette title/counter, OPEN updates img 
   assert.match(failed.reason, /DSP graph error/);
   ctrl.stop();
 });
+
+// ---------------- REGRESSION TESTS FOR ASTRA PR #7 REVIEW (8 FINDINGS) ----------------
+
+test("Hardening #1 & #5: edits during async Save stay preserved and closing library during pending write never resurrects it", async () => {
+  const { CassetteSocket } = await import("../scripts/core/socket.mjs");
+  const gm2 = { id: "gm2", name: "GM2", active: true, isGM: true, role: 4 };
+  const gm1 = globalThis.game.users.get("gm");
+  const origUsersGet = globalThis.game.users.get;
+  globalThis.game.user = gm2;
+  globalThis.game.users.activeGM = gm1;
+  globalThis.game.users.contents = [gm1, gm2, globalThis.game.users.get("p1")];
+  globalThis.game.users.get = (id) => (id === "gm2" ? gm2 : origUsersGet(id));
+
+  let appDom;
+  let renderCount = 0;
+  let releaseWrite;
+  let lastWrittenPayload = null;
+  const app = new CassetteLibraryApp();
+  const origRender = CassetteLibraryApp.prototype.render;
+  const origSocketWrite = CassetteSocket.writeLibrary;
+  CassetteLibraryApp.prototype.render = async function () {
+    renderCount += 1;
+    this.lastContext = await this._prepareContext({});
+    appDom = buildLibraryDom(this.lastContext.selected);
+    this.element = appDom.root;
+    this.rendered = true;
+    await this._onRender(this.lastContext, {});
+    return this;
+  };
+  try {
+    await app.render();
+
+    // 1. Start async Save, then type additional transcript text & add a track before Save resolves
+    CassetteSocket.writeLibrary = async (library, { expectedRevision }) => {
+      assert.equal(expectedRevision, 1);
+      lastWrittenPayload = structuredClone(library);
+      await new Promise(resolve => { releaseWrite = resolve; });
+      const saved = structuredClone(library);
+      saved.revision = 2;
+      settingsStore.library = saved;
+      invalidateLibraryCache();
+      return structuredClone(saved);
+    };
+    appDom.titleInput.value = "First Snapshot";
+    await appDom.titleInput.dispatch("input", { bubbles: true });
+    const savePromise = appDom.root.dispatch("click", { target: appDom.saveBtn });
+    await new Promise(resolve => setImmediate(resolve));
+
+    // User keeps editing while Save is in flight
+    const firstRow = [...appDom.rows.values()][0];
+    const transcriptArea = firstRow.row.querySelector("[data-track-field='transcript']");
+    transcriptArea.value = "Newer transcript typed mid-save";
+    await transcriptArea.dispatch("input", { bubbles: true });
+    await appDom.root.dispatch("click", { target: appDom.addTrackBtn });
+    const rendersBeforeResolve = renderCount;
+
+    releaseWrite();
+    await savePromise;
+
+    // Must NOT wipe newer edits or overwrite DOM with older snapshot
+    assert.equal(renderCount, rendersBeforeResolve);
+    assert.equal(lastWrittenPayload.cassettes[0].tracks.length, 2);
+    assert.equal(app.lastContext.selected.tracks.length, 3);
+    assert.equal(app.lastContext.selected.tracks[0].transcript, "Newer transcript typed mid-save");
+
+    // Subsequent Save sends expectedRevision: 2 and persists newer edits
+    CassetteSocket.writeLibrary = async (library, { expectedRevision }) => {
+      assert.equal(expectedRevision, 2);
+      const saved = structuredClone(library);
+      saved.revision = 3;
+      settingsStore.library = saved;
+      invalidateLibraryCache();
+      return structuredClone(saved);
+    };
+    await appDom.root.dispatch("click", { target: appDom.saveBtn });
+    assert.equal(settingsStore.library.revision, 3);
+    assert.equal(settingsStore.library.cassettes[0].tracks.length, 3);
+    assert.equal(settingsStore.library.cassettes[0].tracks[0].transcript, "Newer transcript typed mid-save");
+
+    // 2. Switching A -> B -> A during pending Save MUST NOT transfer rev 2 onto the re-opened rev 1 draft
+    let rev3Payload = null;
+    CassetteSocket.writeLibrary = async (library, { expectedRevision }) => {
+      assert.equal(expectedRevision, 3);
+      rev3Payload = structuredClone(library);
+      await new Promise(resolve => { releaseWrite = resolve; });
+      const saved = structuredClone(library);
+      saved.revision = 4;
+      settingsStore.library = saved;
+      invalidateLibraryCache();
+      return structuredClone(saved);
+    };
+    appDom.titleInput.value = "Saved Title Rev 4";
+    await appDom.titleInput.dispatch("input", { bubbles: true });
+    const switchRaceSave = appDom.root.dispatch("click", { target: appDom.saveBtn });
+    await new Promise(resolve => setImmediate(resolve));
+
+    // Switch away to tape-secret, then back to tape-1 while Save is still pending (re-reads rev 3!)
+    confirmAnswer = true;
+    await appDom.root.dispatch("click", { target: appDom.selectSecondBtn });
+    const selectFirstBtn = appDom.root.append(createEl("BUTTON", { attrs: { "data-action": "select-cassette", "data-cassette-id": "tape-1" } }));
+    await appDom.root.dispatch("click", { target: selectFirstBtn });
+    const reopenedRow = [...appDom.rows.values()][0];
+    const reopenedTranscript = reopenedRow.row.querySelector("[data-track-field='transcript']");
+    reopenedTranscript.value = "Edited on stale reopened rev 3";
+    await reopenedTranscript.dispatch("input", { bubbles: true });
+
+    releaseWrite();
+    await switchRaceSave;
+    // Re-opened stale draft MUST surface conflict for rev 4 instead of getting base 4!
+    assert.equal(rev3Payload.cassettes[0].title, "Saved Title Rev 4");
+    assert.equal(app.lastContext.hasConflict, true);
+    assert.equal(app.lastContext.conflictRevision, 4);
+    await appDom.root.dispatch("click", { target: appDom.reloadBtn });
+
+    // 3. Closing editor while a Save is pending MUST NOT resurrect/re-render the closed instance
+    CassetteSocket.writeLibrary = async (library) => {
+      await new Promise(resolve => { releaseWrite = resolve; });
+      const saved = structuredClone(library);
+      saved.revision = 5;
+      settingsStore.library = saved;
+      invalidateLibraryCache();
+      return structuredClone(saved);
+    };
+    appDom.titleInput.value = "Save Then Close";
+    await appDom.titleInput.dispatch("input", { bubbles: true });
+    const pendingSave = appDom.root.dispatch("click", { target: appDom.saveBtn });
+    await new Promise(resolve => setImmediate(resolve));
+
+    confirmAnswer = true;
+    await app.close();
+    const rendersAfterClose = renderCount;
+    releaseWrite();
+    await pendingSave;
+    assert.equal(renderCount, rendersAfterClose);
+    assert.equal(app.rendered, false);
+  } finally {
+    CassetteSocket.writeLibrary = origSocketWrite;
+    CassetteLibraryApp.prototype.render = origRender;
+    globalThis.game.users.get = origUsersGet;
+    globalThis.game.user = gm1;
+    globalThis.game.users.activeGM = gm1;
+  }
+});
+
+test("Hardening #2: queued writeLibraryAsAuthority rejects after authority handoff inside queue callback", async () => {
+  const gm1 = globalThis.game.users.get("gm");
+  const gm2 = { id: "gm2", name: "GM2", active: true, isGM: true, role: 4 };
+  const origSet = globalThis.game.settings.set;
+  let releaseFirstSet;
+  let setCalls = 0;
+
+  globalThis.game.settings.set = async (mod, key, val) => {
+    setCalls += 1;
+    if (setCalls === 1) {
+      await new Promise(resolve => { releaseFirstSet = resolve; });
+    }
+    return origSet(mod, key, val);
+  };
+
+  try {
+    const lib1 = structuredClone(settingsStore.library);
+    lib1.cassettes[0].title = "First GM1 Write";
+    const p1 = writeLibraryAsAuthority(lib1, { expectedRevision: 1 });
+
+    const lib2 = structuredClone(settingsStore.library);
+    lib2.cassettes[0].title = "Stale Queued Write";
+    const p2 = writeLibraryAsAuthority(lib2, { expectedRevision: 2 });
+
+    await new Promise(resolve => setImmediate(resolve));
+    // Authority moves to gm2 before queued write #2 runs
+    globalThis.game.users.activeGM = gm2;
+    releaseFirstSet();
+    await p1;
+
+    await assert.rejects(() => p2, (err) => err?.code === "AUTHORITY_MISMATCH");
+    assert.equal(setCalls, 1);
+    assert.equal(settingsStore.library.cassettes[0].title, "First GM1 Write");
+  } finally {
+    globalThis.game.settings.set = origSet;
+    globalThis.game.users.activeGM = gm1;
+  }
+});
+
+test("Hardening #3 & #4: hidden cassette masks physical sticker/alt/font and permission change clears transcript even during active drag", async () => {
+  registerHooks();
+  const player = globalThis.game.users.get("p1");
+  globalThis.game.user = player;
+  settingsStore.library.cassettes[1].label = { font: "SecretFont" };
+  invalidateLibraryCache();
+
+  // 1. Initial context & DOM patch mask physical sticker, dataset, alt, and custom font for hidden cassette
+  settingsStore.deckState = { ...settingsStore.deckState, seq: 30, cassetteId: "tape-secret", trackId: "tr-s1", lidOpen: false };
+  const ctxResult = await buildWidgetContext({
+    deckState: settingsStore.deckState,
+    runtime: { command: null },
+    resolveDuration: () => null,
+    getVolumePercent: () => 80,
+    isMomentaryPressed: () => false,
+    preloadSummary: () => ""
+  });
+  assert.equal(ctxResult.context.cassetteLabelText, "Скрытая запись");
+  assert.equal(ctxResult.context.cassetteTitle, "Скрытая запись");
+  assert.equal(ctxResult.context.trackTitle, "Скрытая запись");
+  assert.doesNotMatch(ctxResult.context.cassetteTitleStyle, /SecretFont/);
+
+  const dom = buildWidgetDom({ includeDrawer: true });
+  let renderCalls = 0;
+  const origRender = CassetteWidget.prototype.render;
+  CassetteWidget.prototype.render = async function () {
+    renderCalls += 1;
+    this.element = dom.appRoot;
+    this.rendered = true;
+    await this._onRender({}, {});
+    return this;
+  };
+  try {
+    const widget = await openWidget({ force: true, silent: true });
+    const stickerLabel = dom.shell.querySelector("[data-cd-cassette-title-text]");
+    const baseImg = dom.shell.querySelector(".cd-player-shell__cassette-base");
+    assert.equal(stickerLabel.textContent, "Скрытая запись");
+    assert.equal(stickerLabel.dataset.cdOriginalText, "Скрытая запись");
+    assert.equal(baseImg.alt, "Скрытая запись");
+    assert.equal(stickerLabel.dataset.font, "");
+
+    // 2. Player views visible cassette, opens transcript, begins dragging, then loses cassette access via role/permissions change
+    settingsStore.library.cassettes[0].access = { mode: "roles", users: [], roles: ["2"] };
+    player.role = 2;
+    invalidateLibraryCache();
+    settingsStore.deckState = { ...settingsStore.deckState, seq: 31, cassetteId: "tape-1", trackId: "tr-1" };
+    widget.cacheDeckState(settingsStore.deckState);
+    assert.equal(stickerLabel.textContent, "Alpha Tape");
+
+    await dom.appRoot.dispatch("click", { target: dom.transcriptBtn });
+    assert.equal(dom.transcript.hidden, false);
+    assert.equal(dom.transcript.textContent, "Visible transcript");
+
+    // Start drag interaction (defers structural render)
+    dom.shell.setPointerCapture = () => {};
+    dom.shell.releasePointerCapture = () => {};
+    await dom.shell.dispatch("pointerdown", { button: 0, pointerId: 1, clientX: 50, clientY: 50, target: dom.shell });
+    const rendersBeforeRevoke = renderCalls;
+
+    // Revoke cassette access while dragging -> transcript & label MUST clear/mask synchronously!
+    player.role = 1;
+    globalThis.Hooks.callAll(HOOKS.permissionsChanged);
+    assert.equal(renderCalls, rendersBeforeRevoke); // structural render still deferred during drag
+    assert.equal(dom.transcript.hidden, true);
+    assert.equal(dom.transcript.textContent, "");
+    assert.equal(dom.transcriptBtn.hidden, true);
+    assert.equal(dom.ticker.textContent, "Скрытая запись");
+    assert.equal(dom.counter.textContent, "--/--");
+    assert.equal(stickerLabel.textContent, "Скрытая запись");
+    assert.equal(baseImg.alt, "Скрытая запись");
+
+    // Even if visibility is retained, permissionsChanged still closes open transcript per §4.3
+    player.role = 2;
+    widget.cacheDeckState({ ...settingsStore.deckState, seq: 32 });
+    await dom.appRoot.dispatch("click", { target: dom.transcriptBtn });
+    assert.equal(dom.transcript.hidden, false);
+    globalThis.Hooks.callAll(HOOKS.permissionsChanged);
+    assert.equal(dom.transcript.hidden, true);
+    assert.equal(dom.transcript.textContent, "");
+  } finally {
+    CassetteWidget.prototype.render = origRender;
+    player.role = 1;
+    globalThis.game.user = globalThis.game.users.get("gm");
+  }
+});
+
+test("Hardening #6 & #8: Secondary GM conflict preserves actualRevision before echo, blocks stale rebase, and import backup failure does not report failed import", async () => {
+  const { formatErrorResult } = await import("../scripts/core/utils.mjs");
+  const { CassetteSocket } = await import("../scripts/core/socket.mjs");
+  const gm2 = { id: "gm2", name: "GM2", active: true, isGM: true, role: 4 };
+  const gm1 = globalThis.game.users.get("gm");
+  const origUsersGet = globalThis.game.users.get;
+
+  // 1. formatErrorResult preserves sanitized numeric revision details
+  const formatted = formatErrorResult(
+    Object.assign(new Error("conflict"), { code: "LIBRARY_CONFLICT", details: { expectedRevision: 10, actualRevision: 11, extraSecret: "drop" } })
+  );
+  assert.deepEqual(formatted.details, { expectedRevision: 10, actualRevision: 11 });
+
+  // 2. Secondary GM receives LIBRARY_CONFLICT over socket BEFORE updateSetting(2) arrives
+  globalThis.game.user = gm2;
+  globalThis.game.users.activeGM = gm1;
+  globalThis.game.users.contents = [gm1, gm2, globalThis.game.users.get("p1")];
+  globalThis.game.users.get = (id) => (id === "gm2" ? gm2 : origUsersGet(id));
+
+  let appDom;
+  const app = new CassetteLibraryApp();
+  const origRender = CassetteLibraryApp.prototype.render;
+  const origSocket = CassetteSocket.socket;
+  const origReady = CassetteSocket.ready;
+  CassetteLibraryApp.prototype.render = async function () {
+    this.lastContext = await this._prepareContext({});
+    appDom = buildLibraryDom(this.lastContext.selected);
+    this.element = appDom.root;
+    this.rendered = true;
+    await this._onRender(this.lastContext, {});
+    return this;
+  };
+  try {
+    await app.render();
+    CassetteSocket.ready = true;
+    CassetteSocket.socket = {
+      executeAsUser: async () => formatted
+    };
+    appDom.titleInput.value = "Conflicting Secondary Edit";
+    await appDom.titleInput.dispatch("input", { bubbles: true });
+    await appDom.root.dispatch("click", { target: appDom.saveBtn });
+
+    // Conflict banner shows immediately with authority actualRevision: 11 even though local rev is still 1
+    assert.equal(app.lastContext.hasConflict, true);
+    assert.equal(app.lastContext.conflictRevision, 11);
+
+    // #keepDraftAfterConflict MUST refuse rebasing while local revision (1) < conflictRevision (11)
+    notifications.length = 0;
+    await appDom.root.dispatch("click", { target: appDom.keepBtn });
+    assert.equal(app.lastContext.hasConflict, true);
+    assert.ok(notifications.some(n => n.level === "warn" && /дождитесь синхронизации/i.test(n.msg)));
+
+    // 3. Import backup download failure does NOT falsely report "импорт не выполнен" and still finalizes UI
+    globalThis.game.user = gm1;
+    globalThis.game.users.activeGM = gm1;
+    await appDom.root.dispatch("click", { target: appDom.reloadBtn });
+
+    const importInput = createEl("INPUT", { attrs: { "data-cd-import-input": "" } });
+    const importPayload = JSON.stringify({
+      library: {
+        schemaVersion: 4,
+        revision: 1,
+        cassettes: [{ id: "imp-ok", title: "Imported OK", description: "", discovered: true, sort: 10, access: { mode: "unlocked", users: [], roles: [] }, effects: { preset: "clean", intensity: 0 }, label: { font: "" }, tracks: [] }]
+      }
+    });
+    importInput.files = [{ name: "import.json", text: async () => importPayload }];
+    importInput.value = "import.json";
+    appDom.root.append(importInput);
+    await app._onRender(app.lastContext, {});
+
+    const origSaveDataToFile = globalThis.foundry.utils.saveDataToFile;
+    globalThis.foundry.utils.saveDataToFile = () => { throw new Error("Download blocked"); };
+    notifications.length = 0;
+    confirmAnswer = true;
+    try {
+      await importInput.dispatch("change", {});
+      assert.equal(settingsStore.library.cassettes[0].id, "imp-ok");
+      assert.equal(app.lastContext.selected.id, "imp-ok");
+      assert.equal(notifications.some(n => /импорт не выполнен/i.test(n.msg)), false);
+      assert.equal(notifications.some(n => n.level === "warn" && /библиотека импортирована.*резервную копию/i.test(n.msg)), true);
+    } finally {
+      globalThis.foundry.utils.saveDataToFile = origSaveDataToFile;
+    }
+  } finally {
+    CassetteSocket.socket = origSocket;
+    CassetteSocket.ready = origReady;
+    CassetteLibraryApp.prototype.render = origRender;
+    globalThis.game.users.get = origUsersGet;
+    globalThis.game.user = gm1;
+    globalThis.game.users.activeGM = gm1;
+    await app.close();
+  }
+});
+
+test("Hardening #7: CassetteButtonSfxApp catches async errors, blocks overlapping writes, preserves form inputs, and avoids unsafe rollback", async () => {
+  const sfxApp = new CassetteButtonSfxApp();
+  const root = createEl("DIV");
+  const form = root.append(createEl("FORM", { attrs: { "data-cd-button-sfx-form": "" } }));
+  const enabledInput = form.append(createEl("INPUT", { name: "enabled", value: "on", attrs: { name: "enabled" } }));
+  enabledInput.type = "checkbox";
+  enabledInput.checked = false;
+  form.append(createEl("INPUT", { name: "volume", value: "70", attrs: { name: "volume" } }));
+  const row = form.append(createEl("ARTICLE", { attrs: { "data-sfx-row": "", "data-sfx-action": "play" } }));
+  const pathInput = row.append(createEl("INPUT", { name: "sfx.play", value: "modules/cassette-deck/assets/sfx/play.ogg", attrs: { name: "sfx.play", "data-sfx-path": "" } }));
+  const saveBtn = form.append(createEl("BUTTON", { attrs: { "data-action": "save-sfx" } }));
+
+  const origSet = globalThis.game.settings.set;
+  let releaseFirst;
+  let writeAttempts = 0;
+  let renderCalls = 0;
+
+  sfxApp.element = root;
+  sfxApp.rendered = true;
+  sfxApp.render = async () => { renderCalls += 1; return sfxApp; };
+  await sfxApp._onRender({}, {});
+
+  try {
+    // 1. Overlapping save clicks only run one write; transportSfx writes first; failure on deckClickSfx
+    // reports partial save WITHOUT rolling back world setting or re-rendering/wiping form inputs!
+    settingsStore.deckClickSfx = true;
+    globalThis.game.settings.set = async (mod, key, val) => {
+      writeAttempts += 1;
+      if (key === SETTINGS.transportSfx && writeAttempts === 1) {
+        await new Promise(resolve => { releaseFirst = resolve; });
+        settingsStore.transportSfx = val;
+        return val;
+      }
+      if (key === SETTINGS.deckClickSfx) {
+        throw new Error("DB write failed");
+      }
+      settingsStore[key] = val;
+      return val;
+    };
+
+    const p1 = root.dispatch("click", { target: saveBtn });
+    const p2 = root.dispatch("click", { target: saveBtn });
+    assert.equal(writeAttempts, 1); // second click ignored while in flight
+    releaseFirst();
+    await Promise.all([p1, p2]);
+
+    assert.equal(renderCalls, 0); // form inputs NOT wiped on error
+    assert.equal(pathInput.value, "modules/cassette-deck/assets/sfx/play.ogg");
+    assert.equal(writeAttempts, 2); // no compensating rollback write against world setting
+    assert.ok(notifications.some(n => n.level === "error" && /частичное сохранение/i.test(n.msg)));
+
+    // 2. First setting rejection (transportSfx) is caught in #onActionClick without unhandled rejection
+    notifications.length = 0;
+    globalThis.game.settings.set = async () => { throw new Error("First write failed"); };
+    await root.dispatch("click", { target: saveBtn });
+    assert.equal(renderCalls, 0);
+    assert.ok(notifications.some(n => n.level === "error" && /First write failed/i.test(n.msg)));
+  } finally {
+    globalThis.game.settings.set = origSet;
+    await sfxApp._preClose({});
+  }
+});
