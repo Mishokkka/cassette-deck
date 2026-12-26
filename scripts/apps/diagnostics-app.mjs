@@ -145,6 +145,7 @@ export class DiagnosticsApp extends HandlebarsApplicationMixin(ApplicationV2) {
   #onActionClick = async (event) => {
     const target = event.target?.closest?.("[data-action]");
     if (!target || !this.element?.contains?.(target)) return;
+    if (target.closest?.(".window-header")) return;
     event.preventDefault();
     const action = target?.dataset?.action;
     if (!action) return;

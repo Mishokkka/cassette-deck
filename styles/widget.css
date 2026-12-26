@@ -730,6 +730,24 @@
   box-shadow: 0 8px 20px rgba(0, 0, 0, 0.46);
 }
 
+.cd-transcript-panel.is-above {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 6px);
+  margin-top: 0;
+  z-index: 10;
+}
+
+.cd-transcript-panel.is-inset {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  bottom: 42px;
+  margin-top: 0;
+  z-index: 10;
+}
+
 @keyframes cd-ticker-marquee {
   0%, 15% { transform: translateX(0); }
   85%, 100% { transform: translateX(var(--cd-ticker-shift, 0px)); }

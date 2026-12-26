@@ -146,6 +146,37 @@ export function resolveDrawerPlacement(rect = {}, viewportWidth = 1440, { prefer
   return { side, inset: true, maxWidth: Math.min(preferredWidth, Math.max(minWidth, Math.floor(vw - margin * 4))) };
 }
 
+export function resolveTranscriptPlacement(
+  anchorRect = {},
+  widgetRect = {},
+  viewportHeight = 900,
+  { preferredMaxHeight = 220, minBelowSpace = 110, minHeight = 72, gap = 6, margin = 12 } = {}
+) {
+  const vh = Math.max(0, Number(viewportHeight) || 0);
+  const anchorBottom = Number.isFinite(Number(anchorRect?.bottom)) ? Number(anchorRect.bottom) : 0;
+  const widgetTop = Number.isFinite(Number(widgetRect?.top))
+    ? Number(widgetRect.top)
+    : (Number.isFinite(Number(anchorRect?.top)) ? Number(anchorRect.top) : 0);
+  const widgetHeight = Math.max(0, Number(widgetRect?.height) || Math.max(0, anchorBottom - widgetTop));
+
+  const spaceBelow = Math.floor(vh - anchorBottom - margin - gap);
+  const spaceAbove = Math.floor(widgetTop - margin - gap);
+
+  if (spaceBelow >= minBelowSpace) {
+    return { placement: "below", maxHeight: Math.min(preferredMaxHeight, spaceBelow) };
+  }
+  if (spaceAbove >= Math.max(minHeight, spaceBelow)) {
+    return { placement: "above", maxHeight: Math.min(preferredMaxHeight, spaceAbove) };
+  }
+  if (spaceBelow >= minHeight) {
+    return { placement: "below", maxHeight: Math.min(preferredMaxHeight, spaceBelow) };
+  }
+  return {
+    placement: "inset",
+    maxHeight: Math.min(preferredMaxHeight, Math.max(minHeight, Math.floor(widgetHeight - 48)))
+  };
+}
+
 export function formatTrackCounter(cassette = null, track = null) {
   const tracks = Array.isArray(cassette?.tracks) ? cassette.tracks : [];
   if (!cassette || !tracks.length) return "--/--";

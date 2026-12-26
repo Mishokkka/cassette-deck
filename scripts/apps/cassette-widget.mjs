@@ -25,7 +25,7 @@ import {
   fixedTimeLabel,
   preloadSummaryLabel
 } from "./widget/widget-state.mjs";
-import { buildWidgetContext, cassetteLabelFontValue, cassetteLabelText, formatTrackCounter, resolveDrawerPlacement, resolveOpenButtonState, resolveReelSpin } from "./widget/widget-context.mjs";
+import { buildWidgetContext, cassetteLabelFontValue, cassetteLabelText, formatTrackCounter, resolveDrawerPlacement, resolveOpenButtonState, resolveReelSpin, resolveTranscriptPlacement } from "./widget/widget-context.mjs";
 
 const { ApplicationV2, HandlebarsApplicationMixin } = foundry.applications.api;
 
@@ -583,11 +583,14 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     const transcript = root?.querySelector?.("[data-cd-transcript]");
     if (!transcript || transcript.hidden) return;
     const anchor = root.querySelector?.(".cd-retro-bar") ?? root;
-    const rect = anchor?.getBoundingClientRect?.();
-    const bottom = Number(rect?.bottom ?? 0);
+    const shell = root.querySelector?.(".cd-player-shell") ?? root;
+    const anchorRect = anchor?.getBoundingClientRect?.() ?? {};
+    const widgetRect = shell?.getBoundingClientRect?.() ?? anchorRect;
     const viewportHeight = Number(window.innerHeight || 900) || 900;
-    const available = Math.max(48, Math.floor(viewportHeight - bottom - 16));
-    transcript.style.maxHeight = `${available}px`;
+    const { placement, maxHeight } = resolveTranscriptPlacement(anchorRect, widgetRect, viewportHeight);
+    transcript.classList?.toggle?.("is-above", placement === "above");
+    transcript.classList?.toggle?.("is-inset", placement === "inset");
+    transcript.style.maxHeight = `${maxHeight}px`;
   }
 
   async #toggleLibrary() {

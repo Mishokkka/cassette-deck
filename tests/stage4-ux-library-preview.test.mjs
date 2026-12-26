@@ -437,7 +437,7 @@ resetEnv();
 
 const { HOOKS, MODULE_ID, SETTINGS } = await import("../scripts/core/constants.mjs");
 const { isEditableElementFocused, registerHooks, registerKeybindings } = await import("../scripts/hooks.mjs");
-const { formatTrackCounter, resolveDrawerPlacement, resolveOpenButtonState, buildWidgetContext } = await import("../scripts/apps/widget/widget-context.mjs");
+const { formatTrackCounter, resolveDrawerPlacement, resolveOpenButtonState, resolveTranscriptPlacement, buildWidgetContext } = await import("../scripts/apps/widget/widget-context.mjs");
 const { WidgetActionController } = await import("../scripts/apps/widget/widget-action-controller.mjs");
 const { CassetteWidget, openWidget, closeWidget, getWidget } = await import("../scripts/apps/cassette-widget.mjs");
 const { CassetteLibraryApp, openLibraryApp } = await import("../scripts/apps/cassette-library-app.mjs");
@@ -641,11 +641,12 @@ test("§4.2 & §4.3: smart drawer placement, full OPEN toggle, disabled action g
     assert.equal(dom.transcriptBtn.hidden, false);
     assert.equal(dom.transcript.hidden, true);
 
-    // Toggle transcript open -> plain text & max-height bounded
+    // Toggle transcript open -> plain text & max-height bounded (stays below when room permits)
     await dom.appRoot.dispatch("click", { target: dom.transcriptBtn });
     assert.equal(dom.transcript.hidden, false);
     assert.equal(dom.transcript.textContent, "Visible transcript");
-    assert.equal(dom.transcript.style.maxHeight, `${900 - 360 - 16}px`);
+    assert.equal(dom.transcript.classList.contains("is-above"), false);
+    assert.equal(dom.transcript.style.maxHeight, "220px");
 
     // Open lid & revoke browseUnlocked for player -> OPEN becomes close-lid and stays enabled!
     globalThis.game.user = globalThis.game.users.get("p1");
@@ -912,8 +913,9 @@ test("§4.4: CassetteButtonSfxApp blocks unsafe SFX paths on save/test and CSS/m
   assert.match(permsCss, /\.cassette-deck\s+\.cd-permissions\s+\.cd-mini-button/);
 
   const libCss = fs.readFileSync(path.resolve("styles/library.css"), "utf8");
-  assert.equal((libCss.match(/\.cd-library__sidebar-actions\s*\{/g) ?? []).length, 1);
-  assert.equal((libCss.match(/\.cd-track-row__top\s*\{/g) ?? []).length, 1);
+  const libBaseCss = libCss.split("@container")[0];
+  assert.equal((libBaseCss.match(/\.cd-library__sidebar-actions\s*\{/g) ?? []).length, 1);
+  assert.equal((libBaseCss.match(/\.cd-track-row__top\s*\{/g) ?? []).length, 1);
 
   const baseCss = fs.readFileSync(path.resolve("styles/base.css"), "utf8");
   assert.match(baseCss, /\.cassette-deck\s+\[hidden\]\s*\{\s*display:\s*none\s*!important;\s*\}/);
@@ -1951,5 +1953,59 @@ test("Hardening #7: CassetteButtonSfxApp catches async errors, blocks overlappin
   } finally {
     globalThis.game.settings.set = origSet;
     await sfxApp._preClose({});
+  }
+});
+
+test("Smoke fix #1: resolveTranscriptPlacement flips above near bottom viewport edge and falls back to inset on cramped screens", async () => {
+  // Plenty of space below -> opens below
+  assert.deepEqual(
+    resolveTranscriptPlacement({ top: 332, bottom: 360 }, { top: 60, height: 266 }, 1000),
+    { placement: "below", maxHeight: 220 }
+  );
+
+  // Deck pushed to bottom edge of 1450x1000 viewport (dot smoke repro) -> flips above cleanly
+  assert.deepEqual(
+    resolveTranscriptPlacement({ top: 964, bottom: 992 }, { top: 690, height: 268 }, 1000),
+    { placement: "above", maxHeight: 220 }
+  );
+
+  // Tight space above -> clamps above height to available space
+  assert.deepEqual(
+    resolveTranscriptPlacement({ top: 350, bottom: 380 }, { top: 140, height: 204 }, 420),
+    { placement: "above", maxHeight: 122 }
+  );
+
+  // Cramped viewport where neither above nor below has minHeight -> inset inside shell
+  assert.deepEqual(
+    resolveTranscriptPlacement({ top: 280, bottom: 310 }, { top: 20, height: 256 }, 330),
+    { placement: "inset", maxHeight: 208 }
+  );
+
+  // Live CassetteWidget DOM toggles .is-above when deck sits at bottom edge and clears it when moved up
+  const widget = new CassetteWidget();
+  const dom = buildWidgetDom();
+  widget.element = dom.appRoot;
+  widget.rendered = true;
+  globalThis.window.innerHeight = 1000;
+  dom.shell._rect = { left: 40, top: 690, right: 470, bottom: 958, width: 430, height: 268 };
+  dom.retroBar._rect = { left: 40, top: 964, right: 470, bottom: 992, width: 430, height: 28 };
+  await widget._onRender({}, {});
+
+  try {
+    await dom.appRoot.dispatch("click", { target: dom.transcriptBtn });
+    assert.equal(dom.transcript.hidden, false);
+    assert.equal(dom.transcript.classList.contains("is-above"), true);
+    assert.equal(dom.transcript.classList.contains("is-inset"), false);
+    assert.equal(dom.transcript.style.maxHeight, "220px");
+
+    // Moving deck up returns transcript to below placement
+    dom.shell._rect = { left: 40, top: 60, right: 470, bottom: 326, width: 430, height: 266 };
+    dom.retroBar._rect = { left: 40, top: 332, right: 470, bottom: 360, width: 430, height: 28 };
+    widget.cacheDeckState(settingsStore.deckState);
+    assert.equal(dom.transcript.classList.contains("is-above"), false);
+    assert.equal(dom.transcript.classList.contains("is-inset"), false);
+    assert.equal(dom.transcript.style.maxHeight, "220px");
+  } finally {
+    await widget._preClose({});
   }
 });

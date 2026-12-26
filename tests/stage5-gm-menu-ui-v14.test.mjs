@@ -1087,9 +1087,67 @@ test("§5.1–§5.3: CSS container queries, bounded scroll, shared primitives, t
   assert.match(diagHbs, /syncActiveLabel/);
   assert.match(diagHbs, /data-action="copy-text"/);
 
+  // Library compact stacked layout stays AFTER base .cd-library__sidebar-actions so cascade works at 528x418
+  const baseActionsIdx = libCss.indexOf(".cd-library__sidebar-actions");
+  const containerIdx = libCss.indexOf("@container (max-width: 700px)");
+  assert.ok(baseActionsIdx >= 0 && containerIdx > baseActionsIdx, "library.css @container block must follow base sidebar-actions rule");
+  const compactBlock = libCss.slice(containerIdx);
+  assert.match(compactBlock, /\.cd-library__sidebar-actions[\s\S]*max-width:\s*none/);
+  assert.match(compactBlock, /\.cd-library-list[\s\S]*min-height:\s*72px/);
+  assert.match(compactBlock, /overflow-y:\s*auto/);
+
+  // Widget transcript flip & inset rules
+  const widgetCss = fs.readFileSync(path.resolve("styles/widget.css"), "utf8");
+  assert.match(widgetCss, /\.cd-transcript-panel\.is-above[\s\S]*bottom:\s*calc\(100%\s*\+\s*6px\)/);
+  assert.match(widgetCss, /\.cd-transcript-panel\.is-inset/);
+
   // Manifest invariants preserved (do not bump verified to 14 before live manual smoke-test)
   const manifest = JSON.parse(fs.readFileSync(path.resolve("module.json"), "utf8"));
   assert.equal(manifest.socket, true);
   assert.equal(manifest.version, "2.0.0");
   assert.equal(manifest.compatibility.verified, "13.351");
+});
+
+test("Smoke fix #3: all 4 GM windows ignore ApplicationV2 .window-header [data-action='close'] clicks without warn or preventDefault", async () => {
+  resetStore();
+  const warnings = [];
+  const origWarn = console.warn;
+  console.warn = (...args) => warnings.push(args.map(String).join(" "));
+
+  const apps = [
+    new CassetteLibraryApp(),
+    new CassettePermissionsApp(),
+    new CassetteButtonSfxApp(),
+    new DiagnosticsApp()
+  ];
+
+  try {
+    for (const app of apps) {
+      const root = createEl("SECTION");
+      const header = root.append(createEl("HEADER", { classes: ["window-header"] }));
+      const closeBtn = header.append(createEl("BUTTON", { attrs: { "data-action": "close" } }));
+      root.append(createEl("DIV", { classes: ["window-content"] }));
+
+      app.element = root;
+      app.rendered = true;
+      await app._onRender({}, {});
+
+      let prevented = false;
+      await root.dispatch("click", {
+        target: closeBtn,
+        preventDefault() { prevented = true; }
+      });
+
+      assert.equal(prevented, false, `${app.constructor.name} must not call preventDefault on .window-header close button`);
+      await app._preClose({});
+    }
+
+    assert.deepEqual(
+      warnings.filter((w) => /Unknown .* action:\s*close/i.test(w)),
+      [],
+      "No GM window may log Unknown <app> action: close"
+    );
+  } finally {
+    console.warn = origWarn;
+  }
 });

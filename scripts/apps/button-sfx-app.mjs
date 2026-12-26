@@ -161,6 +161,7 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
   #onActionClick = async (event) => {
     const button = event.target?.closest?.("[data-action]");
     if (!button || !this.element?.contains?.(button)) return;
+    if (button.closest?.(".window-header")) return;
     event.preventDefault();
     const action = button?.dataset?.action;
     if (!action) return;

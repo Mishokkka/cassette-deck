@@ -147,6 +147,7 @@ export class CassettePermissionsApp extends HandlebarsApplicationMixin(Applicati
   #onActionClick = async (event) => {
     const element = event.target?.closest?.("[data-action]");
     if (!element || !this.element?.contains?.(element)) return;
+    if (element.closest?.(".window-header")) return;
     event.preventDefault();
     const action = element?.dataset?.action;
     if (!action) return;
