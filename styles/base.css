@@ -3,6 +3,10 @@
   box-sizing: border-box;
 }
 
+.cassette-deck [hidden] {
+  display: none !important;
+}
+
 .cassette-deck button,
 .cassette-deck input,
 .cassette-deck textarea,

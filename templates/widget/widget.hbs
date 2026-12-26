@@ -161,5 +161,16 @@
         <i class="fa-solid fa-up-right-and-down-left-from-center"></i>
       </button>
     </section>
+
+    <div class="cd-retro-bar" data-cd-drag-handle>
+      <span class="cd-retro-bar__counter" data-cd-track-counter aria-label="Номер дорожки">{{trackCounter}}</span>
+      <div class="cd-retro-bar__viewport" data-cd-ticker-viewport>
+        <span class="cd-retro-bar__ticker" data-cd-ticker>{{tickerText}}</span>
+      </div>
+      <button type="button" class="cd-retro-bar__transcript-btn" data-action="toggle-transcript" data-no-drag title="Показать / скрыть расшифровку записи" aria-label="Расшифровка записи" aria-expanded="false" {{#unless hasTranscript}}hidden{{/unless}}>
+        <i class="fa-solid fa-file-lines"></i>
+      </button>
+    </div>
+    <div class="cd-transcript-panel" data-cd-transcript data-no-drag role="region" aria-label="Расшифровка дорожки" hidden>{{transcriptText}}</div>
   </section>
 </div>

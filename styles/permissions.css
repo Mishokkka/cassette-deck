@@ -221,7 +221,7 @@
   flex-wrap: wrap;
 }
 
-.cd-mini-button {
+.cassette-deck .cd-permissions .cd-mini-button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -239,8 +239,8 @@
   cursor: pointer;
 }
 
-.cd-mini-button:hover,
-.cd-mini-button:focus-visible {
+.cassette-deck .cd-permissions .cd-mini-button:hover,
+.cassette-deck .cd-permissions .cd-mini-button:focus-visible {
   border-color: var(--cd-border-strong);
   background: rgba(255, 255, 255, 0.08);
   color: #fff4d8;

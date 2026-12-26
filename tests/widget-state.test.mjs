@@ -119,21 +119,38 @@ test("widget transport button builder applies visibility, press state and assets
 });
 
 
-test("physical OPEN button reflects only the lid state", () => {
-  const buttons = buildTransportButtons({
+test("physical OPEN button toggles open-lid / close-lid action, title, and access rules", () => {
+  const areas = {
+    buttonPlay: {}, buttonRewind: {}, buttonForward: {}, buttonPrevious: {},
+    buttonNext: {}, buttonStop: {}, buttonPause: {}, buttonOpen: {}
+  };
+  const openWhileClosed = buildTransportButtons({
     controls: { play: true, pause: true, stop: true, seek: true, next: true, previous: true, eject: true },
-    deckState: { status: "idle", lidOpen: true },
-    canBrowseUnlocked: true,
-    areas: {
-      buttonPlay: {}, buttonRewind: {}, buttonForward: {}, buttonPrevious: {},
-      buttonNext: {}, buttonStop: {}, buttonPause: {}, buttonOpen: {}
-    },
+    deckState: { status: "idle", lidOpen: false },
+    canBrowseUnlocked: false,
+    canCloseLid: true,
+    areas,
     canvas: { width: 100, height: 100 },
     isMomentaryPressed: () => false
-  });
+  }).find((button) => button.id === "open");
+  assert.equal(openWhileClosed.pressed, false);
+  assert.equal(openWhileClosed.action, "open-lid");
+  assert.equal(openWhileClosed.disabled, true);
+  assert.match(openWhileClosed.title, /Открыть крышку/);
 
-  assert.equal(buttons.find((button) => button.id === "open").pressed, true);
-  assert.equal(buttons.find((button) => button.id === "open").action, "open-lid");
+  const closeWhileOpen = buildTransportButtons({
+    controls: { play: true, pause: true, stop: true, seek: true, next: true, previous: true, eject: true },
+    deckState: { status: "idle", lidOpen: true },
+    canBrowseUnlocked: false,
+    canCloseLid: true,
+    areas,
+    canvas: { width: 100, height: 100 },
+    isMomentaryPressed: () => false
+  }).find((button) => button.id === "open");
+  assert.equal(closeWhileOpen.pressed, true);
+  assert.equal(closeWhileOpen.action, "close-lid");
+  assert.equal(closeWhileOpen.disabled, false);
+  assert.match(closeWhileOpen.title, /Закрыть крышку/);
 });
 
 

@@ -136,6 +136,23 @@
   font-size: 11px;
 }
 
+.cd-sfx-row.is-invalid {
+  border-color: rgba(185, 84, 69, 0.72);
+  background: rgba(185, 84, 69, 0.12);
+}
+
+.cd-sfx-row__input {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.cd-sfx-row__warning {
+  color: #ffd5d0;
+  font-size: 11px;
+  line-height: 1.25;
+}
+
 .cd-sfx-row__actions {
   display: inline-flex;
   gap: 4px;

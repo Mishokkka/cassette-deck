@@ -34,16 +34,19 @@
 
   <section class="cd-button-sfx__list">
     {{#each actions}}
-      <article class="cd-sfx-row" data-sfx-row data-sfx-action="{{id}}">
+      <article class="cd-sfx-row {{#if pathIsInvalid}}is-invalid{{/if}}" data-sfx-row data-sfx-action="{{id}}">
         <div class="cd-sfx-row__label">
           <strong id="cd-sfx-label-{{id}}">{{label}}</strong>
           <small>{{id}}</small>
         </div>
-        <div class="cd-input-row">
-          <input type="text" name="sfx.{{id}}" value="{{path}}" data-sfx-path autocomplete="off" aria-labelledby="cd-sfx-label-{{id}}" placeholder="modules/cassette-deck/assets/sfx/{{id}}.ogg">
-          <button type="button" class="cd-icon-button" data-action="browse-sfx" title="Выбрать аудио" aria-label="Выбрать аудио для {{label}}">
-            <i class="fa-solid fa-folder-open"></i>
-          </button>
+        <div class="cd-sfx-row__input">
+          <div class="cd-input-row">
+            <input type="text" name="sfx.{{id}}" value="{{path}}" data-sfx-path autocomplete="off" aria-labelledby="cd-sfx-label-{{id}}" placeholder="modules/cassette-deck/assets/sfx/{{id}}.ogg">
+            <button type="button" class="cd-icon-button" data-action="browse-sfx" title="Выбрать аудио" aria-label="Выбрать аудио для {{label}}">
+              <i class="fa-solid fa-folder-open"></i>
+            </button>
+          </div>
+          <small class="cd-sfx-row__warning" data-sfx-warning {{#unless pathIsInvalid}}hidden{{/unless}}>Небезопасный путь или неподдержиемое расширение.</small>
         </div>
         <div class="cd-sfx-row__actions">
           <button type="button" class="cd-mini-button" data-action="test-sfx" data-sfx-action="{{id}}" title="Проверить" aria-label="Проверить {{label}}">
