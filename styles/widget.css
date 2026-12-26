@@ -194,8 +194,8 @@
   right: 2.5%;
 }
 
-.cd-overlay-button,
-.cd-widget-resize-handle {
+.cassette-deck .cd-overlay-button,
+.cassette-deck .cd-widget-resize-handle {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -618,7 +618,7 @@
   background: rgba(0, 0, 0, 0.18);
 }
 
-.cd-library-drawer .cd-mini-button {
+.cassette-deck .cd-library-drawer .cd-mini-button {
   flex: 0 0 auto;
   min-width: 0 !important;
   min-height: 24px !important;
@@ -684,7 +684,7 @@
   animation: cd-ticker-marquee var(--cd-ticker-duration, 10s) linear infinite alternate;
 }
 
-.cd-retro-bar__transcript-btn {
+.cassette-deck .cd-retro-bar__transcript-btn {
   display: inline-flex;
   flex: 0 0 auto;
   align-items: center;

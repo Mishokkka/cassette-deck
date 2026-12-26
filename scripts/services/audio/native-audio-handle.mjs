@@ -314,7 +314,10 @@ export class NativeAudioHandle {
       previewMs,
       volume,
       isCurrent: () => isCurrent() && !this.#destroyed && playToken === this.#playToken,
-      onCancelRegister: (abortFn) => { this.#cancelShuttleScan = abortFn; }
+      onCancelRegister: (abortFn, previousFn = null) => {
+        if (abortFn) this.#cancelShuttleScan = abortFn;
+        else if (!previousFn || this.#cancelShuttleScan === previousFn) this.#cancelShuttleScan = null;
+      }
     });
   }
 

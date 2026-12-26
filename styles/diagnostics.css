@@ -215,7 +215,7 @@
   white-space: nowrap;
 }
 
-.cd-diag-copy-btn {
+.cassette-deck .cd-diag-copy-btn {
   flex: 0 0 auto;
   min-width: 22px !important;
   min-height: 20px !important;

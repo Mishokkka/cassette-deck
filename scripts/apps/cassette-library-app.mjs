@@ -223,7 +223,13 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
     await this.render({ force: true });
   }
 
-  async #finishLibraryWrite({ selectedCassetteId = undefined, writtenRevision = null, submitGeneration = null, submitSessionId = null } = {}) {
+  async #finishLibraryWrite({
+    selectedCassetteId = undefined,
+    writtenRevision = null,
+    submitGeneration = null,
+    submitSessionId = null,
+    rebaseEditedDraft = false
+  } = {}) {
     if (!this.#isAlive()) return;
     const localRev = Number(readLibrary().revision ?? 0) || 0;
     const targetRev = writtenRevision !== null && Number.isFinite(Number(writtenRevision))
@@ -250,14 +256,21 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
     const editedDuringWrite = submitGeneration !== null && submitGeneration !== this.#editGeneration;
     if (editedDuringWrite) {
       this.#dirty = true;
-      this.#draftBaseRevision = targetRev;
       this.#pendingSelectedCassetteId = undefined;
       this.#awaitingEchoRevision = localRev < targetRev ? targetRev : null;
-      if (localRev > targetRev) {
-        this.#conflictRevision = localRev;
+      if (rebaseEditedDraft) {
+        this.#draftBaseRevision = targetRev;
+        if (localRev > targetRev) {
+          this.#conflictRevision = localRev;
+          if (this.#isAlive()) await this.render({ force: true });
+        } else {
+          this.#conflictRevision = null;
+        }
+      } else if (this.#draftBaseRevision !== null && nextBaseRev !== this.#draftBaseRevision) {
+        // Incompatible write (import/delete/move/normalize/create/duplicate):
+        // preserve the user's new edits as a conflicting draft without advancing base revision.
+        this.#conflictRevision = nextBaseRev;
         if (this.#isAlive()) await this.render({ force: true });
-      } else {
-        this.#conflictRevision = null;
       }
       return;
     }
@@ -653,7 +666,7 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
       throw error;
     }
     ui.notifications.info("Cassette Deck: кассета сохранена.");
-    await this.#finishLibraryWrite({ selectedCassetteId: saved.id, submitGeneration, submitSessionId });
+    await this.#finishLibraryWrite({ selectedCassetteId: saved.id, submitGeneration, submitSessionId, rebaseEditedDraft: true });
   }
 
   async #deleteCassette() {

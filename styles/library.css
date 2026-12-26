@@ -3,7 +3,7 @@
   box-sizing: border-box;
 }
 
-.cd-library-app .window-content {
+.cassette-deck.cd-library-app .window-content {
   display: flex;
   flex-direction: column;
   padding: 0;
@@ -170,7 +170,7 @@
   background: rgba(31, 29, 25, 0.92);
 }
 
-.cd-editor-head {
+.cassette-deck .cd-editor-head {
   position: sticky;
   top: 0;
   z-index: 2;
@@ -397,7 +397,7 @@
   white-space: nowrap;
 }
 
-.cd-field > label {
+.cassette-deck .cd-field > label {
   color: var(--cd-muted);
   font-size: 11px;
   font-weight: 600;

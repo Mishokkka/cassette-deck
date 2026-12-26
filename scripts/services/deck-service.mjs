@@ -3,11 +3,12 @@ import { logger } from "../core/logger.mjs";
 import { getDeckState, setSetting } from "../core/settings.mjs";
 import { canOpenWidget, canUseControl } from "../core/permissions.mjs";
 import { AuthorityService } from "../core/authority.mjs";
-import { getCassetteById, getVisibleCassetteById, readLibrary } from "./library-service.mjs";
+import { getCassetteById, getVisibleCassetteById, isCassetteVisibleToUser, readLibrary } from "./library-service.mjs";
 import { EffectsService } from "./effects-service.mjs";
 import { PreloadService } from "./preload-service.mjs";
 import {
   clampOffset,
+  compareCommandOrder,
   estimateOffset,
   expectedEndAt,
   hasTrackPathChanged,
@@ -190,6 +191,7 @@ function assertValidState(next, { cassette, track, current }) {
 }
 
 let lastAppliedEffectsSnapshot = null;
+let lastLocalAuthorityDeckState = null;
 
 function appliedEffectsKey(deckState = {}) {
   return `${Number(deckState.authorityEpoch ?? 0)}:${Number(deckState.playbackSeq ?? 0)}:${deckState.cassetteId ?? ""}:${deckState.trackId ?? ""}`;
@@ -220,6 +222,9 @@ async function commitTransport({ current, statePatch = {}, action, cassette = nu
     ...commandOptions
   });
   await setSetting(SETTINGS.deckState, next);
+  if (AuthorityService.isLocalAuthority && next.authorityUserId === AuthorityService.authorityUserId) {
+    lastLocalAuthorityDeckState = foundry.utils.deepClone(next);
+  }
   if (playback || commandOptions.forceRefreshEffects) {
     lastAppliedEffectsSnapshot = {
       key: appliedEffectsKey(next),
@@ -270,10 +275,29 @@ export function gmReconcileDeckStateWithLibrary(options) {
 
 async function claimAuthorityState({ reason = "authority-heartbeat", force = false } = {}) {
   requireAuthority();
-  const current = readDeckState();
-  const authorityChanged = current.authorityUserId !== AuthorityService.authorityUserId;
-  const heartbeatOld = getSharedNow() - Number(current.authorityHeartbeatAt ?? 0) > 5_000;
-  if (!force && !authorityChanged && (!isActivePlaybackStatus(current.status) || !heartbeatOld)) return { ok: true, ignored: true, reason: "authority unchanged", deckState: current };
+  const persisted = readDeckState();
+  const authorityChanged = persisted.authorityUserId !== AuthorityService.authorityUserId;
+  const heartbeatOld = getSharedNow() - Number(persisted.authorityHeartbeatAt ?? 0) > 5_000;
+  if (!force && !authorityChanged && (!isActivePlaybackStatus(persisted.status) || !heartbeatOld)) return { ok: true, ignored: true, reason: "authority unchanged", deckState: persisted };
+
+  // If a stale write from a previous GM overwrote world deckState after we already committed
+  // a newer state as the active authority, preserve our newer committed state instead of
+  // re-broadcasting the older snapshot under our higher authorityEpoch.
+  const preserveNewerLocal = reason === "authority-reclaim"
+    && authorityChanged
+    && lastLocalAuthorityDeckState
+    && lastLocalAuthorityDeckState.authorityUserId === AuthorityService.authorityUserId
+    && compareCommandOrder(lastLocalAuthorityDeckState, persisted) > 0;
+  const current = preserveNewerLocal
+    ? {
+        ...foundry.utils.deepClone(lastLocalAuthorityDeckState),
+        authorityUserId: persisted.authorityUserId,
+        revision: Math.max(Number(persisted.revision ?? 0), Number(lastLocalAuthorityDeckState.revision ?? 0)),
+        seq: Math.max(Number(persisted.seq ?? 0), Number(lastLocalAuthorityDeckState.seq ?? 0)),
+        playbackSeq: Math.max(Number(persisted.playbackSeq ?? 0), Number(lastLocalAuthorityDeckState.playbackSeq ?? 0)),
+        authorityEpoch: Math.max(Number(persisted.authorityEpoch ?? 0), Number(lastLocalAuthorityDeckState.authorityEpoch ?? 0))
+      }
+    : persisted;
 
   const cassette = current.cassetteId ? getCassetteById(current.cassetteId) : null;
   const track = resolveTrack(cassette, current.trackId, { fallback: false });
@@ -640,10 +664,20 @@ async function gmReconcileDeckStateWithLibraryNow({ reason = "library-changed" }
 
 export function gmBuildSyncCommand({ requesterId = null, reason = "manual" } = {}) {
   requireAuthority();
-  if (requesterId) requireRequester(requesterId);
-  const deckState = readDeckState();
+  const requester = requesterId ? requireRequester(requesterId) : game.user;
+  const rawDeckState = readDeckState();
   const serverNow = getSharedNow();
-  const command = buildCommandFromDeckState(deckState, { now: serverNow, syncReason: reason });
+  const cassette = rawDeckState.cassetteId ? getCassetteById(rawDeckState.cassetteId) : null;
+  const canSeeCassette = !cassette || requester?.isGM || isCassetteVisibleToUser(cassette, requester);
+  const redactHiddenIdle = !canSeeCassette && rawDeckState.status !== "playing";
+  const deckState = redactHiddenIdle
+    ? { ...rawDeckState, cassetteId: null, trackId: null, trackPath: null, duration: null, expectedEndAt: null }
+    : rawDeckState;
+  const command = buildCommandFromDeckState(deckState, {
+    now: serverNow,
+    syncReason: reason,
+    ...(redactHiddenIdle ? { cassette: null, track: null } : {})
+  });
   return { ok: true, serverNow, deckState, command };
 }
 

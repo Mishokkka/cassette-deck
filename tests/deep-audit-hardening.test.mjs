@@ -229,7 +229,7 @@ globalThis.game = {
 
 resetStore();
 
-const { gmHandleTransportRequest, gmReconcileDeckStateWithLibrary, ensureAuthorityState } = await import("../scripts/services/deck-service.mjs");
+const { gmBuildSyncCommand, gmHandleTransportRequest, gmReconcileDeckStateWithLibrary, ensureAuthorityState } = await import("../scripts/services/deck-service.mjs");
 const { invalidateLibraryCache, getCassetteSummaries, getVisibleTrackSummaries, getCassettes } = await import("../scripts/services/library-service.mjs");
 const { SyncService } = await import("../scripts/services/sync-service.mjs");
 const { PreloadService } = await import("../scripts/services/preload-service.mjs");
@@ -329,6 +329,14 @@ test("Audit #3 & Minor #2: Hidden cassette tracks never preload or leak through 
     const playerPreload = globalThis.game.cassetteDeck.getPreloadState();
     assert.equal(playerPreload.entries.some((e) => e.path.includes("secret")), false);
     assert.equal(playerPreload.entries.some((e) => e.path === "audio/t1.ogg"), true);
+
+    // Non-GM sync request while hidden cassette is stopped/idle redacts hidden IDs & path
+    globalThis.game.user = gm1;
+    settingsStore.deckState.status = "stopped";
+    const redactedSync = gmBuildSyncCommand({ requesterId: viewerUser.id, reason: "test-redacted" });
+    assert.equal(redactedSync.deckState.cassetteId, null);
+    assert.equal(redactedSync.deckState.trackPath, null);
+    assert.equal(redactedSync.command.path, null);
   } finally {
     globalThis.Audio = origAudio;
     PreloadService.clear();
@@ -368,16 +376,24 @@ test("Audit #4, #5, #6, #7: Authority reclaims on stale GM write & sanitizes del
   assert.equal(claimed.deckState.trackId, null);
   const firstEpoch = claimed.deckState.authorityEpoch;
 
-  // #4: Stale GM2 write reverting authorityUserId triggers reclaim with strictly higher epoch
+  // #4: Stale GM2 write reverting authorityUserId & older cassette triggers reclaim while preserving GM1's newer committed state
   SyncService.start();
   await new Promise((r) => setImmediate(r));
+  const newerPlay = await gmHandleTransportRequest({ requesterId: gm1.id, action: "play", cassetteId: "c-vis-2", trackId: "t21" });
+  const newerEpoch = newerPlay.deckState.authorityEpoch;
   settingsStore.deckState.authorityUserId = "gm2";
-  settingsStore.deckState.authorityEpoch = firstEpoch - 1;
+  settingsStore.deckState.authorityEpoch = newerEpoch - 1;
+  settingsStore.deckState.cassetteId = "c-vis";
+  settingsStore.deckState.trackId = "t1";
+  settingsStore.deckState.trackPath = "audio/t1.ogg";
+  settingsStore.deckState.seq = newerPlay.deckState.seq - 1;
+  settingsStore.deckState.playbackSeq = newerPlay.deckState.playbackSeq - 1;
   SyncService.handleDeckStateChanged(settingsStore.deckState);
   await new Promise((r) => setImmediate(r));
   await new Promise((r) => setImmediate(r));
   assert.equal(settingsStore.deckState.authorityUserId, "gm1");
-  assert.ok(settingsStore.deckState.authorityEpoch > firstEpoch);
+  assert.ok(settingsStore.deckState.authorityEpoch > newerEpoch);
+  assert.equal(settingsStore.deckState.cassetteId, "c-vis-2");
   SyncService.stop();
 });
 
@@ -657,8 +673,8 @@ test("Audit #13, #14, #20 & Minor CSS/Template invariants hold", () => {
   assert.match(diagHbs, /class="cd-mini-button cd-diag-copy-btn"/);
 
   const widgetCss = fs.readFileSync(path.resolve("styles/widget.css"), "utf8");
-  assert.match(widgetCss, /\.cd-overlay-button,\s*\.cd-widget-resize-handle\s*\{[\s\S]*min-height:\s*0/);
-  assert.match(widgetCss, /\.cd-library-drawer\s+\.cd-mini-button\s*\{[\s\S]*min-height:\s*24px/);
+  assert.match(widgetCss, /\.cassette-deck\s+\.cd-overlay-button,\s*\.cassette-deck\s+\.cd-widget-resize-handle\s*\{[\s\S]*min-height:\s*0/);
+  assert.match(widgetCss, /\.cassette-deck\s+\.cd-library-drawer\s+\.cd-mini-button\s*\{[\s\S]*min-height:\s*24px/);
 
   const sfxHbs = fs.readFileSync(path.resolve("templates/gm/button-sfx.hbs"), "utf8");
   assert.match(sfxHbs, /\{\{#unless isGM\}\}/);

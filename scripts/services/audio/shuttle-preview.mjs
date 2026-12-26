@@ -138,7 +138,7 @@ export async function playHtmlShuttleScan({
     return playedAny;
   } finally {
     cancelWake = null;
-    onCancelRegister?.(null);
+    onCancelRegister?.(null, abort);
   }
 }
 

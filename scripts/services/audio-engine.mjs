@@ -57,12 +57,14 @@ class CassetteAudioEngine {
   #lastAutoplayNotice = -Infinity;
   #dspUnlockPending = false;
   #deferredDspParams = null;
+  #dspUnlockGeneration = 0;
 
   #scheduleDeferredDspUnlock(params) {
     if (!params?.nativeEffects?.enabled) {
       this.#clearDeferredDspUnlock();
       return;
     }
+    this.#dspUnlockGeneration += 1;
     this.#deferredDspParams = params;
     if (this.#dspUnlockPending) return;
     this.#dspUnlockPending = true;
@@ -70,6 +72,7 @@ class CassetteAudioEngine {
   }
 
   #clearDeferredDspUnlock() {
+    this.#dspUnlockGeneration += 1;
     this.#deferredDspParams = null;
     if (!this.#dspUnlockPending) return;
     this.#dspUnlockPending = false;
@@ -83,9 +86,10 @@ class CassetteAudioEngine {
     if (!params || !handle?.playing) return this.#clearDeferredDspUnlock();
     const resume = resumeSharedAudioContextSync();
     this.#clearDeferredDspUnlock();
+    const unlockGen = this.#dspUnlockGeneration;
     void Promise.resolve(resume)
       .then(() => {
-        if (this.#handle === handle && handle.playing) {
+        if (unlockGen === this.#dspUnlockGeneration && this.#handle === handle && handle.playing) {
           return handle.refreshEffects(params);
         }
       })
@@ -622,6 +626,7 @@ class CassetteAudioEngine {
     const effectsChanged = Boolean(command.forceRefreshEffects)
       || (this.#appliedEffectsSignature !== null && targetEffectsSig !== this.#appliedEffectsSignature);
     if (effectsChanged) {
+      this.#clearDeferredDspUnlock();
       await this.#handle.refreshEffects?.({
         playbackRate,
         nativeEffects: command.nativeEffects ?? null
