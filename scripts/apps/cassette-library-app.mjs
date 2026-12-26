@@ -56,6 +56,7 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
   #lastSelfSavedRevision = null;
   #writeInFlightCount = 0;
   #awaitingEchoRevision = null;
+  #awaitingEchoIncompatible = false;
   #missedExternalLibrary = null;
   #renderedRevision = null;
   #pendingSelectedCassetteId = undefined;
@@ -274,18 +275,25 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
       }
       return;
     }
-    this.#resetDraftState(nextBaseRev);
     if (localRev >= targetRev) {
+      this.#resetDraftState(nextBaseRev);
       this.#awaitingEchoRevision = null;
+      this.#awaitingEchoIncompatible = false;
       if (selectedCassetteId !== undefined) this.#selectedCassetteId = selectedCassetteId;
       this.#pendingSelectedCassetteId = undefined;
       if (!this.#isAlive()) return;
       await this.render({ force: true });
     } else {
       // Secondary GM: RPC resolved before Foundry delivered updateSetting(targetRev).
-      // Block further writes until localRev catches up so stale local snapshots cannot overwrite newer cassettes.
+      // For incompatible writes (delete/import/move/normalize/create/duplicate), do NOT advance
+      // #draftBaseRevision onto targetRev until the setting echo arrives & re-renders, so edits
+      // typed into the stale DOM during the echo gap become a visible conflict instead of
+      // silently resurrecting a deleted cassette or overwriting an import.
       this.#awaitingEchoRevision = targetRev;
+      this.#awaitingEchoIncompatible = !rebaseEditedDraft;
       this.#pendingSelectedCassetteId = selectedCassetteId;
+      this.#resetDraftState(rebaseEditedDraft ? nextBaseRev : localRev);
+      if (!rebaseEditedDraft) this.#draftBaseRevision = localRev;
     }
   }
 
@@ -296,8 +304,10 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
       this.#missedExternalLibrary = incomingLibrary ?? readLibrary();
       return;
     }
+    const wasIncompatibleEcho = this.#awaitingEchoIncompatible;
     if (this.#awaitingEchoRevision !== null && currentRevision >= this.#awaitingEchoRevision) {
       this.#awaitingEchoRevision = null;
+      this.#awaitingEchoIncompatible = false;
     }
     const matchedOrPassedSelf = this.#lastSelfSavedRevision !== null && currentRevision >= this.#lastSelfSavedRevision;
     const exactSelfEcho = this.#lastSelfSavedRevision !== null && currentRevision === this.#lastSelfSavedRevision;
@@ -305,7 +315,7 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
       if (matchedOrPassedSelf) {
         this.#lastSelfSavedRevision = null;
         this.#pendingSelectedCassetteId = undefined;
-        if (exactSelfEcho) return;
+        if (exactSelfEcho && !wasIncompatibleEcho) return;
       }
       if (this.#draftBaseRevision !== null && currentRevision !== this.#draftBaseRevision && this.#conflictRevision !== currentRevision) {
         this.#conflictRevision = currentRevision;
@@ -595,6 +605,7 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
     if (!this.#isAlive()) return;
     this.#previewController.stop();
     this.#awaitingEchoRevision = null;
+    this.#awaitingEchoIncompatible = false;
     this.#pendingSelectedCassetteId = undefined;
     this.#lastSelfSavedRevision = null;
     this.#missedExternalLibrary = null;
@@ -1099,6 +1110,7 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
     this.#pendingUiState = null;
     this.#previewController.stop();
     this.#awaitingEchoRevision = null;
+    this.#awaitingEchoIncompatible = false;
     this.#pendingSelectedCassetteId = undefined;
     this.#lastSelfSavedRevision = null;
     this.#missedExternalLibrary = null;

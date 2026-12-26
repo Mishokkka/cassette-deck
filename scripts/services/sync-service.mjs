@@ -20,6 +20,7 @@ export class SyncService {
   static #started = false;
   static #claimRetryTimer = null;
   static #claimRetryAttempt = 0;
+  static #reclaimPending = false;
   static #lastPulseAt = null;
   static #lastRequestAt = null;
   static #lastPulseResult = null;
@@ -40,6 +41,7 @@ export class SyncService {
     this.#claimGeneration++;
     this.#authorityReady = false;
     this.#claimRetryAttempt = 0;
+    this.#reclaimPending = false;
     this.#endDeferrals = 0;
     this.#lastObservedRuntimeTime = null;
     if (this.#gmPulseTimer) window.clearInterval(this.#gmPulseTimer);
@@ -68,15 +70,20 @@ export class SyncService {
     }
     this.restartPulseTimer();
     this.#scheduleNaturalEnd({});
+    if (reason === "authority-reclaim") this.#reclaimPending = true;
+    else if (reason !== "claim-retry") this.#reclaimPending = false;
     if (!AuthorityService.isLocalAuthority) {
       this.#claimRetryAttempt = 0;
+      this.#reclaimPending = false;
       return;
     }
+    const preserveLocal = this.#reclaimPending;
     try {
-      const result = await ensureAuthorityState({ reason });
+      const result = await ensureAuthorityState({ reason, preserveLocal });
       if (!this.#started || generation !== this.#claimGeneration || !AuthorityService.isLocalAuthority) return;
       this.#authorityReady = true;
       this.#claimRetryAttempt = 0;
+      this.#reclaimPending = false;
       this.#scheduleNaturalEndWithCache(getDeckState());
       this.#startGmPulse();
       if (result?.command && compareCommandOrder(result.command, getDeckState()) >= 0) {

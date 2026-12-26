@@ -243,6 +243,23 @@ class CassetteAudioEngine {
     }, 1000);
   }
 
+  async #applyEffectsRefresh({ command, playbackRate, targetEffectsSig, isCurrent }) {
+    this.#clearDeferredDspUnlock();
+    await this.#handle?.refreshEffects?.({
+      playbackRate,
+      nativeEffects: command.nativeEffects ?? null
+    });
+    if (!isCurrent()) return false;
+    this.#appliedEffectsSignature = targetEffectsSig;
+    const sharedCtx = getSharedAudioContext();
+    if (command.nativeEffects?.enabled && this.#handle?.effectsState?.enabled === false && sharedCtx && sharedCtx.state !== "running") {
+      this.#scheduleDeferredDspUnlock({ playbackRate, nativeEffects: command.nativeEffects });
+    } else {
+      this.#clearDeferredDspUnlock();
+    }
+    return true;
+  }
+
   async #reconcileDeferredAcoustics(identity, isCurrent) {
     if (!isCurrent() || !this.#handle?.playing) return;
     const fresh = getDeckState();
@@ -273,12 +290,8 @@ class CassetteAudioEngine {
     const effectsChanged = this.#appliedEffectsSignature === null || targetEffectsSig !== this.#appliedEffectsSignature;
     if (effectsChanged) {
       const playbackRate = Math.max(0.1, Number(freshCommand.playbackRate ?? 1) || 1);
-      await this.#handle.refreshEffects?.({
-        playbackRate,
-        nativeEffects: freshCommand.nativeEffects ?? null
-      });
-      if (!isCurrent()) return;
-      this.#appliedEffectsSignature = targetEffectsSig;
+      const applied = await this.#applyEffectsRefresh({ command: freshCommand, playbackRate, targetEffectsSig, isCurrent });
+      if (!applied) return;
     }
     const targetVolume = this.#desiredVolume ?? this.#normalizeOutputVolume(freshCommand.volume ?? 0.8, freshCommand.volumeMultiplier ?? this.#worldVolumeMultiplier ?? 1);
     if (effectsChanged || this.#handle.volume === null || Math.abs(Number(this.#handle.volume) - targetVolume) > 0.001) {
@@ -626,19 +639,8 @@ class CassetteAudioEngine {
     const effectsChanged = Boolean(command.forceRefreshEffects)
       || (this.#appliedEffectsSignature !== null && targetEffectsSig !== this.#appliedEffectsSignature);
     if (effectsChanged) {
-      this.#clearDeferredDspUnlock();
-      await this.#handle.refreshEffects?.({
-        playbackRate,
-        nativeEffects: command.nativeEffects ?? null
-      });
-      if (!isCurrent()) return { ok: true, ignored: true };
-      this.#appliedEffectsSignature = targetEffectsSig;
-      const sharedCtx = getSharedAudioContext();
-      if (command.nativeEffects?.enabled && this.#handle.effectsState?.enabled === false && sharedCtx && sharedCtx.state !== "running") {
-        this.#scheduleDeferredDspUnlock({ playbackRate, nativeEffects: command.nativeEffects });
-      } else {
-        this.#clearDeferredDspUnlock();
-      }
+      const applied = await this.#applyEffectsRefresh({ command, playbackRate, targetEffectsSig, isCurrent });
+      if (!applied) return { ok: true, ignored: true };
     }
     const targetVolume = this.#desiredVolume ?? this.#normalizeOutputVolume(command.volume ?? 0.8, command.volumeMultiplier ?? this.#worldVolumeMultiplier ?? 1);
     if (effectsChanged || this.#handle.volume === null || Math.abs(Number(this.#handle.volume) - targetVolume) > 0.001) {

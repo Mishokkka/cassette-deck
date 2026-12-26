@@ -13,6 +13,7 @@ export class PreloadService {
   static #warmInfo = null;
   static #lastWarmSummary = null;
   static #warmGeneration = 0;
+  static #cacheClearGeneration = 0;
   static #stats = { hits: 0, misses: 0, timeouts: 0, errors: 0, evicted: 0, cancelled: 0, obsolete: 0 };
 
   static #makeWarmSummary(overrides = {}) {
@@ -44,13 +45,20 @@ export class PreloadService {
     const path = String(track.path).trim();
     if (!path) return { ok: false, reason: "track has empty audio path" };
 
+    const startClearGen = this.#cacheClearGeneration;
+    const expectedWarmGen = Number.isFinite(Number(options.warmGeneration)) ? Number(options.warmGeneration) : null;
+    const isInvalidated = () => startClearGen !== this.#cacheClearGeneration
+      || (expectedWarmGen !== null && expectedWarmGen !== this.#warmGeneration);
+
     const cached = this.#cache.get(path);
     if (cached) {
       cached.lastAccessed = Date.now();
       if (cached.promise && cached.status === "loading") await cached.promise.catch(() => null);
+      if (isInvalidated()) return { ok: false, path, status: "cancelled", reason: "preload cache invalidated" };
       const latest = this.#cache.get(path);
       if (latest && latest !== cached) {
         if (latest.promise && latest.status === "loading") await latest.promise.catch(() => null);
+        if (isInvalidated()) return { ok: false, path, status: "cancelled", reason: "preload cache invalidated" };
         const latestFailed = ["error", "timeout", "cancelled", "obsolete"].includes(latest.status) || latest.ok === false;
         if (!latestFailed || options.retryFailed === false) {
           this.#stats.hits += 1;
@@ -69,10 +77,12 @@ export class PreloadService {
         this.#cache.delete(path);
       } else if (current && current.status === "loading") {
         await current.promise?.catch(() => null);
+        if (isInvalidated()) return { ok: false, path, status: "cancelled", reason: "preload cache invalidated" };
         return current;
       }
     }
 
+    if (isInvalidated()) return { ok: false, path, status: "cancelled", reason: "preload cache invalidated" };
     this.#stats.misses += 1;
     this.#enforceCacheLimit({ reserve: 1 });
 
@@ -319,6 +329,7 @@ export class PreloadService {
   }
 
   static clear() {
+    this.#cacheClearGeneration += 1;
     for (const entry of this.#cache.values()) this.#releaseEntry(entry, { countEvicted: false });
 
     this.#cache.clear();

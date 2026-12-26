@@ -273,7 +273,7 @@ export function gmReconcileDeckStateWithLibrary(options) {
   return enqueueDeckMutation(() => gmReconcileDeckStateWithLibraryNow(options));
 }
 
-async function claimAuthorityState({ reason = "authority-heartbeat", force = false } = {}) {
+async function claimAuthorityState({ reason = "authority-heartbeat", force = false, preserveLocal = false } = {}) {
   requireAuthority();
   const persisted = readDeckState();
   const authorityChanged = persisted.authorityUserId !== AuthorityService.authorityUserId;
@@ -283,7 +283,7 @@ async function claimAuthorityState({ reason = "authority-heartbeat", force = fal
   // If a stale write from a previous GM overwrote world deckState after we already committed
   // a newer state as the active authority, preserve our newer committed state instead of
   // re-broadcasting the older snapshot under our higher authorityEpoch.
-  const preserveNewerLocal = reason === "authority-reclaim"
+  const preserveNewerLocal = (Boolean(preserveLocal) || reason === "authority-reclaim")
     && authorityChanged
     && lastLocalAuthorityDeckState
     && lastLocalAuthorityDeckState.authorityUserId === AuthorityService.authorityUserId

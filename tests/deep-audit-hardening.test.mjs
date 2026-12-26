@@ -686,3 +686,187 @@ test("Audit #13, #14, #20 & Minor CSS/Template invariants hold", () => {
   assert.match(widgetHbs, /\{\{#if canSelectCassette\}\}[\s\S]*data-action="close-lid"[\s\S]*data-action="open-lid"/);
   assert.match(widgetHbs, /aria-pressed="/);
 });
+
+test("Astra Audit M1 & m1: failed authority reclaim preserves newer local state across claim-retry, and preload waiter does not restart after clear()", async () => {
+  resetStore();
+  invalidateLibraryCache();
+
+  // M1: First reclaim attempt fails transiently, automatic claim-retry succeeds and preserves GM1's newer cassette
+  SyncService.start();
+  await new Promise((r) => setImmediate(r));
+  const newerPlay = await gmHandleTransportRequest({ requesterId: gm1.id, action: "play", cassetteId: "c-vis-2", trackId: "t21" });
+  const newerEpoch = newerPlay.deckState.authorityEpoch;
+
+  // Stale write from GM2 overwrites world deckState
+  settingsStore.deckState.authorityUserId = "gm2";
+  settingsStore.deckState.authorityEpoch = newerEpoch - 1;
+  settingsStore.deckState.cassetteId = "c-vis";
+  settingsStore.deckState.trackId = "t1";
+  settingsStore.deckState.trackPath = "audio/t1.ogg";
+  settingsStore.deckState.seq = newerPlay.deckState.seq - 1;
+  settingsStore.deckState.playbackSeq = newerPlay.deckState.playbackSeq - 1;
+
+  const origSet = game.settings.set;
+  let failOnce = true;
+  game.settings.set = async (...args) => {
+    if (failOnce && args[1] === "deckState") {
+      failOnce = false;
+      throw new Error("transient reclaim write failure");
+    }
+    return origSet(...args);
+  };
+  const origSetTimeout = window.setTimeout;
+  let retryCallback = null;
+  window.setTimeout = (fn, delay) => {
+    if (delay === 1500) {
+      retryCallback = fn;
+      return 9999;
+    }
+    return origSetTimeout(fn, delay);
+  };
+
+  try {
+    SyncService.handleDeckStateChanged(settingsStore.deckState);
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(typeof retryCallback, "function", "Failed reclaim should schedule claim-retry");
+
+    retryCallback();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(settingsStore.deckState.authorityUserId, "gm1");
+    assert.ok(settingsStore.deckState.authorityEpoch > newerEpoch);
+    assert.equal(settingsStore.deckState.cassetteId, "c-vis-2", "claim-retry must preserve GM1's newer local cassette");
+  } finally {
+    window.setTimeout = origSetTimeout;
+    game.settings.set = origSet;
+    SyncService.stop();
+  }
+
+  // m1: Preload waiter does NOT allocate a new Audio or repopulate cache after PreloadService.clear()
+  PreloadService.clear();
+  let allocs = 0;
+  const origAudio = globalThis.Audio;
+  globalThis.Audio = class MockSlowAudio {
+    constructor() {
+      allocs += 1;
+      this._handlers = new Map();
+      this.readyState = 0;
+    }
+    addEventListener(evt, fn) { this._handlers.set(evt, fn); }
+    removeEventListener() {}
+    removeAttribute() {}
+    load() {}
+  };
+  try {
+    const p1 = PreloadService.preloadTrack({ path: "audio/slow-cancel.ogg" });
+    const p2 = PreloadService.preloadTrack({ path: "audio/slow-cancel.ogg" });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(allocs, 1);
+    PreloadService.clear();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.status, "cancelled");
+    assert.equal(r2.status, "cancelled");
+    assert.equal(allocs, 1, "Waiter must not allocate replacement Audio after clear()");
+    assert.equal(PreloadService.getState().length, 0, "Cleared cache must stay empty");
+  } finally {
+    globalThis.Audio = origAudio;
+    PreloadService.clear();
+  }
+});
+
+test("Astra Audit M2: secondary GM editing stale form during incompatible delete echo gap triggers conflict instead of resurrecting deleted cassette", async () => {
+  resetStore();
+  invalidateLibraryCache();
+  const { CassetteSocket } = await import("../scripts/core/socket.mjs");
+
+  globalThis.game.user = gm2;
+  globalThis.game.users.activeGM = gm1;
+  const origSocket = CassetteSocket.socket;
+  const origReady = CassetteSocket.ready;
+  const origFormData = globalThis.FormData;
+
+  globalThis.FormData = class SimpleFD {
+    constructor(form) { this._form = form; }
+    get(key) { return this._form._fields?.[key] ?? null; }
+  };
+
+  let lastContext = null;
+  let clickHandler = null;
+  let inputHandler = null;
+  const formMock = {
+    _fields: { id: "c-vis", title: "Visible Tape", description: "", sort: "10", accessMode: "unlocked", effectPreset: "clean", effectIntensity: "1", labelFont: "" },
+    matches: (s) => s === "[data-cd-library-form]",
+    closest: (s) => (s === "[data-cd-library-form]" ? formMock : null),
+    querySelector: () => null,
+    querySelectorAll: () => []
+  };
+  const titleInputMock = {
+    name: "title",
+    value: "Visible Tape",
+    matches: () => false,
+    closest: (s) => (s === "[data-cd-library-form]" ? formMock : null)
+  };
+  const deleteBtnMock = {
+    dataset: { action: "delete-cassette" },
+    closest: (s) => (s === "[data-action]" ? deleteBtnMock : null)
+  };
+
+  const app = new CassetteLibraryApp();
+  app.render = async function () {
+    lastContext = await this._prepareContext({});
+    this.element = {
+      contains: () => true,
+      addEventListener(evt, fn) {
+        if (evt === "click") clickHandler = fn;
+        if (evt === "input") inputHandler = fn;
+      },
+      removeEventListener() {},
+      querySelector: (s) => (s === "[data-cd-library-form]" ? formMock : null),
+      querySelectorAll: () => []
+    };
+    this.rendered = true;
+    await this._onRender(lastContext, {});
+    return this;
+  };
+
+  try {
+    await app.render();
+    assert.equal(lastContext.selected.id, "c-vis");
+
+    // Simulate secondary GM delete RPC succeeding on authority GM1 BEFORE local updateSetting echo arrives!
+    const deletedLibrary = structuredClone(settingsStore.library);
+    deletedLibrary.revision = 2;
+    deletedLibrary.cassettes = deletedLibrary.cassettes.filter((c) => c.id !== "c-vis");
+    CassetteSocket.ready = true;
+    CassetteSocket.socket = {
+      executeAsUser: async () => ({ ok: true, library: deletedLibrary })
+    };
+
+    const deletePending = clickHandler({ target: deleteBtnMock, preventDefault() {} });
+    await new Promise((r) => setImmediate(r));
+    confirmResolver?.(true);
+    await deletePending;
+
+    // Echo has NOT arrived yet (local rev is still 1). Secondary GM types into stale form during echo gap!
+    formMock._fields.title = "Edited Deleted Tape";
+    titleInputMock.value = "Edited Deleted Tape";
+    inputHandler({ target: titleInputMock });
+
+    // Now the exact self-echo (rev 2) arrives from Foundry!
+    settingsStore.library = deletedLibrary;
+    invalidateLibraryCache();
+    app.handleExternalLibraryChange(deletedLibrary);
+    await new Promise((r) => setImmediate(r));
+
+    assert.equal(lastContext.hasConflict, true, "Editing stale form during incompatible delete echo gap MUST show conflict banner");
+    assert.equal(lastContext.conflictRevision, 2);
+  } finally {
+    CassetteSocket.socket = origSocket;
+    CassetteSocket.ready = origReady;
+    globalThis.FormData = origFormData;
+    await app.close({ forceClose: true });
+    globalThis.game.user = gm1;
+    globalThis.game.users.activeGM = gm1;
+  }
+});
