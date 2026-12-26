@@ -54,9 +54,18 @@ export function getErrorCode(error, fallback = "UNKNOWN") {
 }
 
 export function formatErrorResult(error, fallbackReason = "operation failed", fallbackCode = "UNKNOWN") {
-  return {
+  const result = {
     ok: false,
     reason: error?.message ?? fallbackReason,
     code: getErrorCode(error, fallbackCode)
   };
+  const details = {};
+  if (error?.details?.expectedRevision !== null && error?.details?.expectedRevision !== undefined && Number.isFinite(Number(error.details.expectedRevision))) {
+    details.expectedRevision = Number(error.details.expectedRevision);
+  }
+  if (error?.details?.actualRevision !== null && error?.details?.actualRevision !== undefined && Number.isFinite(Number(error.details.actualRevision))) {
+    details.actualRevision = Number(error.details.actualRevision);
+  }
+  if (Object.keys(details).length) result.details = details;
+  return result;
 }

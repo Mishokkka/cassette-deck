@@ -173,6 +173,7 @@ export async function writeLibraryAsAuthority(library, { expectedRevision = null
   AuthorityService.assertLocalAuthority();
 
   const run = libraryWriteQueue.then(async () => {
+    AuthorityService.assertLocalAuthority();
     const currentRevision = getLibrarySnapshot().revision;
     if (expectedRevision !== null && Number(expectedRevision) !== currentRevision) {
       throw codedError("The cassette library changed in another GM window. Reload before saving.", "LIBRARY_CONFLICT", { expectedRevision, actualRevision: currentRevision });

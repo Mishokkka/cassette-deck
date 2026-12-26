@@ -116,7 +116,10 @@ export function registerHooks() {
   Hooks.on(HOOKS.permissionsChanged, () => {
     const widget = getWidget();
     if (widget && !canOpenWidget(game.user)) void closeWidget();
-    else rerenderIfRendered(widget);
+    else {
+      widget?.handlePermissionsChanged?.();
+      rerenderIfRendered(widget);
+    }
     if (ui.controls?.rendered !== false) ui.controls?.render?.({ reset: true });
     rerenderIfRendered(getPermissionsApp());
     rerenderIfRendered(getDiagnosticsApp());

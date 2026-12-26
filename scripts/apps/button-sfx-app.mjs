@@ -1,4 +1,5 @@
 import { DEFAULT_TRANSPORT_SFX, SETTINGS, TEMPLATES } from "../core/constants.mjs";
+import { logger } from "../core/logger.mjs";
 import { getSetting, setSetting } from "../core/settings.mjs";
 import { isSafeAudioPath } from "../models/validators.mjs";
 import { EffectsService, normalizeTransportSfxSettings, TRANSPORT_SFX_ACTIONS } from "../services/effects-service.mjs";
@@ -26,6 +27,8 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
   static PARTS = {
     body: { template: TEMPLATES.buttonSfx }
   };
+
+  #writeInFlight = false;
 
   async _prepareContext(options) {
     const context = await super._prepareContext(options);
@@ -81,15 +84,56 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
     const action = button?.dataset?.action;
     if (!action) return;
 
-    if (action === "save-sfx") return this.#save();
-    if (action === "reset-sfx") return this.#reset();
-    if (action === "test-sfx") return this.#test(button.dataset.sfxAction);
-    if (action === "browse-sfx") return this.#browse(button.closest("[data-sfx-row]"));
-    if (action === "clear-sfx") return this.#clear(button.closest("[data-sfx-row]"));
+    try {
+      if (action === "save-sfx") return await this.#save();
+      if (action === "reset-sfx") return await this.#reset();
+      if (action === "test-sfx") return await this.#test(button.dataset.sfxAction);
+      if (action === "browse-sfx") return this.#browse(button.closest("[data-sfx-row]"));
+      if (action === "clear-sfx") return this.#clear(button.closest("[data-sfx-row]"));
+    } catch (error) {
+      logger.error("Button SFX action failed.", error);
+      ui.notifications?.error?.(`Cassette Deck: ${error?.message ?? "ошибка настроек звуков"}`);
+    }
   };
+
+  async #persistSettings({ enabled, transportSfx }) {
+    if (this.#writeInFlight) return { ok: false, skipped: true };
+    this.#writeInFlight = true;
+    const prevEnabled = Boolean(getSetting(SETTINGS.deckClickSfx));
+    let firstWritten = false;
+    try {
+      await setSetting(SETTINGS.deckClickSfx, enabled);
+      firstWritten = true;
+      await setSetting(SETTINGS.transportSfx, transportSfx);
+      return { ok: true };
+    } catch (error) {
+      if (firstWritten) {
+        let rolledBack = prevEnabled === enabled;
+        if (!rolledBack) {
+          try {
+            await setSetting(SETTINGS.deckClickSfx, prevEnabled);
+            rolledBack = true;
+          } catch (rollbackError) {
+            logger.error("Button SFX rollback of deckClickSfx failed.", rollbackError);
+          }
+        }
+        const detail = rolledBack
+          ? "не удалось сохранить пути звуков; переключатель звуков возвращён в исходное состояние."
+          : "частичное сохранение: переключатель звуков обновлён, но пути звуков не сохранились.";
+        logger.error(`Button SFX partial persistence error: ${detail}`, error);
+        ui.notifications?.error?.(`Cassette Deck: ${detail} (${error?.message ?? "ошибка"})`);
+        if (this.rendered) await this.render({ force: true });
+        return { ok: false, partial: !rolledBack, rolledBack, error };
+      }
+      throw error;
+    } finally {
+      this.#writeInFlight = false;
+    }
+  }
 
   async #save() {
     if (!game.user?.isGM) return ui.notifications.warn("Cassette Deck: эти настройки может менять только GM.");
+    if (this.#writeInFlight) return false;
     const form = this.element.querySelector("[data-cd-button-sfx-form]");
     if (!form) return ui.notifications.warn("Cassette Deck: форма настроек не найдена.");
     const formData = new FormData(form);
@@ -113,18 +157,27 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
     const fallbackSynth = formData.get("fallbackSynth") === "on";
     const enabled = formData.get("enabled") === "on";
 
-    await setSetting(SETTINGS.deckClickSfx, enabled);
-    await setSetting(SETTINGS.transportSfx, normalizeTransportSfxSettings({ volume, fallbackSynth, actions }));
+    const persisted = await this.#persistSettings({
+      enabled,
+      transportSfx: normalizeTransportSfxSettings({ volume, fallbackSynth, actions })
+    });
+    if (!persisted.ok) return false;
     ui.notifications.info("Cassette Deck: звуки кнопок сохранены.");
-    await this.render({ force: true });
+    if (this.rendered) await this.render({ force: true });
+    return true;
   }
 
   async #reset() {
     if (!game.user?.isGM) return ui.notifications.warn("Cassette Deck: эти настройки может менять только GM.");
-    await setSetting(SETTINGS.deckClickSfx, true);
-    await setSetting(SETTINGS.transportSfx, foundry.utils.deepClone(DEFAULT_TRANSPORT_SFX));
+    if (this.#writeInFlight) return false;
+    const persisted = await this.#persistSettings({
+      enabled: true,
+      transportSfx: foundry.utils.deepClone(DEFAULT_TRANSPORT_SFX)
+    });
+    if (!persisted.ok) return false;
     ui.notifications.info("Cassette Deck: звуки кнопок сброшены.");
-    await this.render({ force: true });
+    if (this.rendered) await this.render({ force: true });
+    return true;
   }
 
   async #test(action) {
