@@ -5,6 +5,7 @@ import { getSetting, setSetting } from "./settings.mjs";
 import { AuthorityService } from "./authority.mjs";
 import { normalizeCassette } from "../models/cassette.mjs";
 import { estimateOffset, expectedEndAt as computeExpectedEndAt, normalizePlaybackRate, normalizeTrackPath } from "../models/deck-state.mjs";
+import { isSafeAudioPath } from "../models/validators.mjs";
 
 const MIGRATION_VERSION = 6;
 let migrationInProgress = false;
@@ -86,8 +87,10 @@ export function migrateDeckStateValue(raw, library) {
   const cassette = library?.cassettes?.find?.((item) => item.id === deck.cassetteId) ?? null;
   const track = cassette?.tracks?.find?.((item) => item.id === deck.trackId) ?? null;
   const previousPath = normalizeTrackPath(deck.trackPath);
-  const nextPath = track ? normalizeTrackPath(track.path) : previousPath;
+  const rawNextPath = track ? normalizeTrackPath(track.path) : (cassette ? previousPath : null);
+  const nextPath = rawNextPath && isSafeAudioPath(rawNextPath, { allowRemote: false }) ? rawNextPath : null;
   const sameMediaIdentity = Boolean(track && previousPath && nextPath && previousPath === nextPath);
+  const legacyMissingPath = Boolean(track && !previousPath && nextPath);
   const deckDuration = normalizeDuration(deck.duration);
   const trackDuration = normalizeDuration(track?.duration);
   const duration = sameMediaIdentity
@@ -98,15 +101,21 @@ export function migrateDeckStateValue(raw, library) {
   const playbackRate = normalizePlaybackRate(deck.playbackRate);
   const offset = Math.max(0, Number(deck.offset ?? 0) || 0);
   const durationChanged = sameMediaIdentity && duration !== null && duration !== deckDuration;
-  const expectedEndAt = !sameMediaIdentity
-    ? null
-    : (durationChanged
+  let expectedEndAt = null;
+  if (sameMediaIdentity) {
+    expectedEndAt = durationChanged
       ? (status === "playing" && startedAt ? computeExpectedEndAt({ ...deck, status, startedAt, offset, playbackRate }, duration, now) : null)
-      : normalizeTimestamp(deck.expectedEndAt));
-  const expired = (status === "playing" && (!track || !nextPath || Boolean(deck.lidOpen)
+      : normalizeTimestamp(deck.expectedEndAt);
+  } else if (legacyMissingPath && status === "playing" && startedAt && duration !== null) {
+    expectedEndAt = computeExpectedEndAt({ ...deck, status, startedAt, offset, playbackRate }, duration, now);
+  }
+  const activeStatus = status === "playing" || status === "paused";
+  const expired = (status === "playing" && (!cassette || !track || !nextPath || Boolean(deck.lidOpen)
     || (previousPath && !sameMediaIdentity) || !startedAt
     || (!durationChanged && expectedEndAt && expectedEndAt <= now) || (duration && estimateOffset({ ...deck, status, startedAt, offset, playbackRate }, now) >= duration)))
-    || (status === "paused" && (!track || !nextPath || (previousPath && !sameMediaIdentity)));
+    || (status === "paused" && (!cassette || !track || !nextPath || (previousPath && !sameMediaIdentity)));
+  const resolvedCassetteId = cassette ? String(cassette.id) : null;
+  const resolvedTrackId = cassette && track ? String(track.id) : null;
   return {
     ...deck,
     schemaVersion: SCHEMA_VERSIONS.deckState,
@@ -116,15 +125,15 @@ export function migrateDeckStateValue(raw, library) {
     authorityEpoch: Math.max(0, Number(deck.authorityEpoch ?? 0) || 0),
     authorityUserId: deck.authorityUserId ? String(deck.authorityUserId) : null,
     authorityHeartbeatAt: normalizeTimestamp(deck.authorityHeartbeatAt),
-    status: expired ? "stopped" : status,
-    cassetteId: deck.cassetteId ? String(deck.cassetteId) : null,
-    trackId: deck.trackId ? String(deck.trackId) : null,
-    trackPath: nextPath,
+    status: expired ? "stopped" : (!cassette && !activeStatus ? "idle" : status),
+    cassetteId: resolvedCassetteId,
+    trackId: resolvedTrackId,
+    trackPath: resolvedTrackId ? nextPath : null,
     startedAt: expired ? null : startedAt,
     pausedAt: expired ? null : normalizeTimestamp(deck.pausedAt),
     offset: expired ? 0 : offset,
     playbackRate,
-    duration,
+    duration: resolvedTrackId ? duration : null,
     expectedEndAt: expired ? null : expectedEndAt,
     volume: Math.min(1, Math.max(0, Number(deck.volume ?? 0.8) || 0)),
     lidOpen: Boolean(deck.lidOpen)

@@ -6,6 +6,7 @@ import { canOpenWidget } from "../core/permissions.mjs";
 import { isSafeAudioPath } from "../models/validators.mjs";
 import { CassetteSocket } from "../core/socket.mjs";
 import { AudioEngine } from "./audio-engine.mjs";
+import { getLibraryApp } from "../apps/cassette-library-app.mjs";
 import { PreloadService } from "./preload-service.mjs";
 import { SyncService } from "./sync-service.mjs";
 import { inspectLibrary, readLibrary, repairLibrary as repairLibraryState } from "./library-service.mjs";
@@ -133,7 +134,7 @@ function buildQaChecks(summary, library) {
   const selectedTrack = selectedCassette?.tracks?.find((track) => track.id === deckState.trackId) ?? null;
   const tracks = library.cassettes.flatMap((cassette) => (cassette.tracks ?? []).map((track) => ({ cassette, track })));
   const unsafeTrackCount = tracks.filter(({ track }) => track.path && !isSafeAudioPath(track.path, { allowRemote: false })).length;
-  const unknownDurationCount = tracks.filter(({ track }) => track.path && normalizeDuration(track.duration) === null && PreloadService.getCachedDuration(track.path) === null).length;
+  const unknownDurationCount = tracks.filter(({ track }) => track.path && normalizeDuration(track.duration) === null && PreloadService.peekCachedDuration(track.path) === null).length;
   const longLibrary = library.cassettes.length >= 50 || tracks.length >= 150;
 
   checks.push(qaCheck(
@@ -235,6 +236,7 @@ function buildQaChecks(summary, library) {
 }
 
 export async function resetLocalAudio() {
+  getLibraryApp()?.stopPreview?.();
   await AudioEngine.unload();
   return { ok: true, runtime: AudioEngine.getRuntimeState() };
 }

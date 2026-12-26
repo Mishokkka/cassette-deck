@@ -8,6 +8,7 @@ import {
   duplicateCassette,
   getCassettes,
   getVisibleCassetteById,
+  getVisibleTrackSummaries,
   importLibrary,
   previewLibraryImport,
   rollbackLibrary,
@@ -51,7 +52,21 @@ export function registerPublicApi() {
     broadcastSync: (options = {}) => SyncService.broadcastPulse(options),
     getSyncStatus: () => SyncService.getStatus(),
     getAudioRuntime: () => AudioEngine.getRuntimeState(),
-    getPreloadState: () => PreloadService.getSummary(),
+    getPreloadState: () => {
+      const summary = PreloadService.getSummary();
+      if (game.user?.isGM) return summary;
+      const visiblePaths = new Set(getVisibleTrackSummaries({ visibleTo: game.user }).map((track) => track.path));
+      const entries = (summary.entries ?? []).filter((entry) => visiblePaths.has(entry.path));
+      return {
+        ...summary,
+        cacheSize: entries.length,
+        ready: entries.filter((entry) => entry.status === "ready").length,
+        loading: entries.filter((entry) => entry.status === "loading").length,
+        timeout: entries.filter((entry) => entry.status === "timeout").length,
+        errors: entries.filter((entry) => entry.status === "error").length,
+        entries
+      };
+    },
     preloadCurrent: (options = {}) => PreloadService.warmFromCurrentContext({ reason: "api", force: true, ...options }),
     clearPreloadCache: () => PreloadService.clear(),
     getDiagnostics: () => getDiagnosticsSummary(),

@@ -1,4 +1,7 @@
 <form class="cd-button-sfx" data-cd-button-sfx-form>
+  {{#unless isGM}}
+    <p class="cd-empty-note">Эту панель может открывать только GM.</p>
+  {{else}}
   <header class="cd-button-sfx__head">
     <div>
       <h2>Звуки кнопок плеера</h2>
@@ -72,4 +75,5 @@
       </article>
     {{/each}}
   </section>
+  {{/unless}}
 </form>

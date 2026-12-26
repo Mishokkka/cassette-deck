@@ -9,19 +9,19 @@
           <p>{{cassettes.length}} в библиотеке</p>
         </div>
         <div class="cd-library__sidebar-actions">
-          <button type="button" class="cd-icon-button" data-action="import-library" title="Импорт JSON">
+          <button type="button" class="cd-icon-button" data-action="import-library" title="Импорт JSON" aria-label="Импорт библиотеки из JSON">
             <i class="fa-solid fa-file-import"></i>
           </button>
-          <button type="button" class="cd-icon-button" data-action="export-library" title="Экспорт JSON">
+          <button type="button" class="cd-icon-button" data-action="export-library" title="Экспорт JSON" aria-label="Экспорт библиотеки в JSON">
             <i class="fa-solid fa-file-export"></i>
           </button>
-          <button type="button" class="cd-icon-button" data-action="normalize-sort" title="Нормализовать порядок">
+          <button type="button" class="cd-icon-button" data-action="normalize-sort" title="Нормализовать порядок" aria-label="Нормализовать порядок кассет">
             <i class="fa-solid fa-arrow-down-short-wide"></i>
           </button>
-          <button type="button" class="cd-icon-button" data-action="open-permissions" title="Права управления">
+          <button type="button" class="cd-icon-button" data-action="open-permissions" title="Права управления" aria-label="Открыть права управления">
             <i class="fa-solid fa-user-lock"></i>
           </button>
-          <button type="button" class="cd-icon-button" data-action="create-cassette" title="Создать кассету">
+          <button type="button" class="cd-icon-button" data-action="create-cassette" title="Создать кассету" aria-label="Создать новую кассету">
             <i class="fa-solid fa-plus"></i>
           </button>
         </div>
@@ -218,15 +218,15 @@
                       </div>
                     </div>
 
-                    <label class="cd-field">
-                      <span>Файл</span>
+                    <div class="cd-field">
+                      <label for="cd-track-path-{{id}}">Файл</label>
                       <div class="cd-input-row">
-                        <input type="text" data-track-field="path" value="{{path}}" autocomplete="off" aria-invalid="{{#if pathIsInvalid}}true{{else}}false{{/if}}" {{#if pathIsInvalid}}aria-describedby="cd-track-warning-{{id}}"{{/if}} placeholder="worlds/my-world/audio/cassette.ogg">
+                        <input id="cd-track-path-{{id}}" type="text" data-track-field="path" value="{{path}}" autocomplete="off" aria-invalid="{{#if pathIsInvalid}}true{{else}}false{{/if}}" {{#if pathIsInvalid}}aria-describedby="cd-track-warning-{{id}}"{{/if}} placeholder="worlds/my-world/audio/cassette.ogg">
                         <button type="button" class="cd-icon-button" data-action="browse-audio" title="Выбрать аудио" aria-label="Выбрать аудио для «{{title}}»">
                           <i class="fa-solid fa-folder-open"></i>
                         </button>
                       </div>
-                    </label>
+                    </div>
 
                     <p class="cd-warning" id="cd-track-warning-{{id}}" data-track-warning {{#unless pathIsInvalid}}hidden{{/unless}}>Путь выглядит небезопасно или имеет неподдержиемое расширение.</p>
 

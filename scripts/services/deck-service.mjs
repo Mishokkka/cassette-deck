@@ -3,11 +3,12 @@ import { logger } from "../core/logger.mjs";
 import { getDeckState, setSetting } from "../core/settings.mjs";
 import { canOpenWidget, canUseControl } from "../core/permissions.mjs";
 import { AuthorityService } from "../core/authority.mjs";
-import { getCassetteById, getVisibleCassetteById, readLibrary } from "./library-service.mjs";
+import { getCassetteById, getVisibleCassetteById, isCassetteVisibleToUser, readLibrary } from "./library-service.mjs";
 import { EffectsService } from "./effects-service.mjs";
 import { PreloadService } from "./preload-service.mjs";
 import {
   clampOffset,
+  compareCommandOrder,
   estimateOffset,
   expectedEndAt,
   hasTrackPathChanged,
@@ -106,12 +107,17 @@ function nextCommandSequence(current = {}, { playback = false } = {}) {
   };
 }
 
+let lastClaimedAuthorityEpoch = 0;
+
 function claimAuthority(current = {}) {
   const authorityUserId = AuthorityService.authorityUserId;
   const changed = current.authorityUserId !== authorityUserId;
+  const baseEpoch = Math.max(0, Number(current.authorityEpoch ?? 0), lastClaimedAuthorityEpoch);
+  const authorityEpoch = changed ? baseEpoch + 1 : Math.max(1, baseEpoch);
+  lastClaimedAuthorityEpoch = authorityEpoch;
   return {
     authorityUserId,
-    authorityEpoch: changed ? Math.max(0, Number(current.authorityEpoch ?? 0)) + 1 : Math.max(1, Number(current.authorityEpoch ?? 1)),
+    authorityEpoch,
     authorityHeartbeatAt: getSharedNow()
   };
 }
@@ -185,6 +191,7 @@ function assertValidState(next, { cassette, track, current }) {
 }
 
 let lastAppliedEffectsSnapshot = null;
+let lastLocalAuthorityDeckState = null;
 
 function appliedEffectsKey(deckState = {}) {
   return `${Number(deckState.authorityEpoch ?? 0)}:${Number(deckState.playbackSeq ?? 0)}:${deckState.cassetteId ?? ""}:${deckState.trackId ?? ""}`;
@@ -215,6 +222,9 @@ async function commitTransport({ current, statePatch = {}, action, cassette = nu
     ...commandOptions
   });
   await setSetting(SETTINGS.deckState, next);
+  if (AuthorityService.isLocalAuthority && next.authorityUserId === AuthorityService.authorityUserId) {
+    lastLocalAuthorityDeckState = foundry.utils.deepClone(next);
+  }
   if (playback || commandOptions.forceRefreshEffects) {
     lastAppliedEffectsSnapshot = {
       key: appliedEffectsKey(next),
@@ -263,15 +273,79 @@ export function gmReconcileDeckStateWithLibrary(options) {
   return enqueueDeckMutation(() => gmReconcileDeckStateWithLibraryNow(options));
 }
 
-async function claimAuthorityState({ reason = "authority-heartbeat", force = false } = {}) {
+async function claimAuthorityState({ reason = "authority-heartbeat", force = false, preserveLocal = false } = {}) {
   requireAuthority();
-  const current = readDeckState();
-  const authorityChanged = current.authorityUserId !== AuthorityService.authorityUserId;
-  const heartbeatOld = getSharedNow() - Number(current.authorityHeartbeatAt ?? 0) > 5_000;
-  if (!force && !authorityChanged && (!isActivePlaybackStatus(current.status) || !heartbeatOld)) return { ok: true, ignored: true, reason: "authority unchanged", deckState: current };
+  const persisted = readDeckState();
+  const authorityChanged = persisted.authorityUserId !== AuthorityService.authorityUserId;
+  const heartbeatOld = getSharedNow() - Number(persisted.authorityHeartbeatAt ?? 0) > 5_000;
+  if (!force && !authorityChanged && (!isActivePlaybackStatus(persisted.status) || !heartbeatOld)) return { ok: true, ignored: true, reason: "authority unchanged", deckState: persisted };
+
+  // If a stale write from a previous GM overwrote world deckState after we already committed
+  // a newer state as the active authority, preserve our newer committed state instead of
+  // re-broadcasting the older snapshot under our higher authorityEpoch.
+  const preserveNewerLocal = (Boolean(preserveLocal) || reason === "authority-reclaim")
+    && authorityChanged
+    && lastLocalAuthorityDeckState
+    && lastLocalAuthorityDeckState.authorityUserId === AuthorityService.authorityUserId
+    && compareCommandOrder(lastLocalAuthorityDeckState, persisted) > 0;
+  const current = preserveNewerLocal
+    ? {
+        ...foundry.utils.deepClone(lastLocalAuthorityDeckState),
+        authorityUserId: persisted.authorityUserId,
+        revision: Math.max(Number(persisted.revision ?? 0), Number(lastLocalAuthorityDeckState.revision ?? 0)),
+        seq: Math.max(Number(persisted.seq ?? 0), Number(lastLocalAuthorityDeckState.seq ?? 0)),
+        playbackSeq: Math.max(Number(persisted.playbackSeq ?? 0), Number(lastLocalAuthorityDeckState.playbackSeq ?? 0)),
+        authorityEpoch: Math.max(Number(persisted.authorityEpoch ?? 0), Number(lastLocalAuthorityDeckState.authorityEpoch ?? 0))
+      }
+    : persisted;
 
   const cassette = current.cassetteId ? getCassetteById(current.cassetteId) : null;
   const track = resolveTrack(cassette, current.trackId, { fallback: false });
+  const activePlayback = isActivePlaybackStatus(current.status);
+
+  if (current.cassetteId && !cassette) {
+    return commitTransport({
+      current,
+      statePatch: {
+        status: activePlayback ? "stopped" : "idle",
+        cassetteId: null,
+        trackId: null,
+        trackPath: null,
+        duration: null,
+        offset: 0,
+        startedAt: null,
+        pausedAt: null,
+        expectedEndAt: null
+      },
+      action: activePlayback ? "stop" : "sync",
+      cassette: null,
+      track: null,
+      playback: activePlayback,
+      commandOptions: { offset: 0, suppressClick: true, syncReason: `${reason}:missing-cassette` }
+    });
+  }
+
+  if (cassette && activePlayback && (!track || !isPlayableTrack(track) || Boolean(current.lidOpen))) {
+    const fallbackTrack = track && isPlayableTrack(track) ? track : (cassette.tracks?.[0] ?? null);
+    return commitTransport({
+      current,
+      statePatch: {
+        status: "stopped",
+        cassetteId: cassette.id,
+        trackId: fallbackTrack?.id ?? null,
+        offset: 0,
+        startedAt: null,
+        pausedAt: null,
+        expectedEndAt: null
+      },
+      action: "stop",
+      cassette,
+      track: fallbackTrack,
+      playback: true,
+      commandOptions: { offset: 0, suppressClick: true, syncReason: `${reason}:invalid-active-state` }
+    });
+  }
+
   return commitTransport({
     current,
     statePatch: {},
@@ -324,18 +398,34 @@ async function gmHandleTransportRequestNow(payload = {}) {
   const current = readDeckState();
 
   if (action === "open") {
-    if (!requester.isGM && !canUseControl("browseUnlocked", requester)) throw codedError("This user cannot open the cassette lid.", "PERMISSION_DENIED");
+    if (!requester.isGM && (!canUseControl("browseUnlocked", requester) || !canUseControl("selectCassette", requester))) {
+      throw codedError("This user cannot open the cassette lid.", "PERMISSION_DENIED");
+    }
     assertNotThrottled(action, requester);
     return gmOpenTransport(current);
   }
   if (action === "closeLid") {
-    if (!requester.isGM && !canOpenWidget(requester)) throw codedError("This user cannot close the cassette lid.", "PERMISSION_DENIED");
+    if (!requester.isGM && !canUseControl("selectCassette", requester)) throw codedError("This user cannot close the cassette lid.", "PERMISSION_DENIED");
     assertNotThrottled(action, requester);
+    if (!current.lidOpen) return gmNoopTransport(current, action, "lid is already closed");
     return gmCloseLidTransport(current);
   }
 
   const permissionAction = ["seekBackward", "seekForward"].includes(action) ? "seek" : action;
   assertUserCan(permissionAction, requester);
+  if (!requester.isGM && !["stop", "pause", "eject", "volume"].includes(action)) {
+    if (payload.cassetteId !== undefined && payload.cassetteId !== null && payload.cassetteId !== current.cassetteId) {
+      assertUserCan("selectCassette", requester);
+    }
+    if (payload.trackId !== undefined && payload.trackId !== null && payload.trackId !== current.trackId) {
+      if (!canUseControl("selectCassette", requester) && !canUseControl("next", requester) && !canUseControl("previous", requester)) {
+        throw codedError("This user cannot select tracks directly.", "PERMISSION_DENIED");
+      }
+    }
+    if (action === "play" && payload.offset !== undefined && payload.offset !== null) {
+      assertUserCan("seek", requester);
+    }
+  }
   assertNotThrottled(action, requester);
 
   if (current.lidOpen && ["play", "pause", "stop", "seekBackward", "seekForward", "next", "previous"].includes(action)) {
@@ -374,9 +464,13 @@ async function gmHandleTransportRequestNow(payload = {}) {
   if (action === "play") {
     if (!isPlayableTrack(track)) return gmNoopTransport(current, action, "selected track is not playable");
     const sameTrack = current.cassetteId === cassette.id && current.trackId === track.id;
-    const offset = current.status === "paused" && sameTrack
+    const hasExplicitOffset = payload.offset !== undefined && payload.offset !== null;
+    if (current.status === "playing" && sameTrack && !hasExplicitOffset) {
+      return gmNoopTransport(current, action, "already playing");
+    }
+    const offset = current.status === "paused" && sameTrack && !hasExplicitOffset
       ? clampOffset(current.offset, getKnownDuration(track))
-      : clampOffset(payload.offset ?? (sameTrack ? current.offset : 0) ?? 0, getKnownDuration(track));
+      : clampOffset(hasExplicitOffset ? payload.offset : (sameTrack ? current.offset : 0), getKnownDuration(track));
     return gmPlayTransport({ current, cassette, track, offset, action: "play" });
   }
 
@@ -550,18 +644,40 @@ async function gmReconcileDeckStateWithLibraryNow({ reason = "library-changed" }
     }
   }
   if (!invalidTrack) return { ok: true, ignored: true, reason: "selection is still valid" };
-  if (activePlayback) return { ...(await gmStopTransport(current)), reason };
   const fallbackTrack = cassette.tracks?.[0] ?? null;
+  if (activePlayback) {
+    return {
+      ...(await commitTransport({
+        current,
+        statePatch: { status: "stopped", cassetteId: cassette.id, trackId: fallbackTrack?.id ?? null, offset: 0, startedAt: null, pausedAt: null },
+        action: "stop",
+        cassette,
+        track: fallbackTrack,
+        playback: true,
+        commandOptions: { offset: 0, suppressClick: true }
+      })),
+      reason
+    };
+  }
   return commitTransport({ current, statePatch: { status: "idle", cassetteId: cassette.id, trackId: fallbackTrack?.id ?? null, offset: 0, startedAt: null, pausedAt: null }, action: "select", cassette, track: fallbackTrack, playback: true, commandOptions: { offset: 0, suppressClick: true } });
 }
 
 export function gmBuildSyncCommand({ requesterId = null, reason = "manual" } = {}) {
   requireAuthority();
   const requester = requesterId ? requireRequester(requesterId) : game.user;
-  if (!requester.isGM && !canOpenWidget(requester)) throw codedError("This user cannot open the cassette deck widget.", "PERMISSION_DENIED");
-  const deckState = readDeckState();
+  const rawDeckState = readDeckState();
   const serverNow = getSharedNow();
-  const command = buildCommandFromDeckState(deckState, { now: serverNow, syncReason: reason });
+  const cassette = rawDeckState.cassetteId ? getCassetteById(rawDeckState.cassetteId) : null;
+  const canSeeCassette = !cassette || requester?.isGM || isCassetteVisibleToUser(cassette, requester);
+  const redactHiddenIdle = !canSeeCassette && rawDeckState.status !== "playing";
+  const deckState = redactHiddenIdle
+    ? { ...rawDeckState, cassetteId: null, trackId: null, trackPath: null, duration: null, expectedEndAt: null }
+    : rawDeckState;
+  const command = buildCommandFromDeckState(deckState, {
+    now: serverNow,
+    syncReason: reason,
+    ...(redactHiddenIdle ? { cassette: null, track: null } : {})
+  });
   return { ok: true, serverNow, deckState, command };
 }
 

@@ -37,6 +37,7 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
   #externalChangePending = false;
   #missedExternalChange = false;
   #closingApproved = false;
+  #confirmingClose = false;
   #disposed = false;
 
   async _prepareContext(options) {
@@ -46,6 +47,7 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
 
     return {
       ...context,
+      isGM: Boolean(game.user?.isGM),
       enabled,
       fallbackSynth: Boolean(sfx.fallbackSynth),
       volume: Math.round(Number(sfx.volume ?? DEFAULT_TRANSPORT_SFX.volume) * 100),
@@ -192,6 +194,9 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
     try {
       await setSetting(SETTINGS.transportSfx, transportSfx);
       pathsWritten = true;
+      // Clear our own synchronous transportSfx hook echo so a failure on deckClickSfx
+      // does not falsely claim another window modified settings.
+      this.#missedExternalChange = false;
       if (enabled !== prevEnabled) {
         await setSetting(SETTINGS.deckClickSfx, enabled);
       }
@@ -293,6 +298,7 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
   }
 
   async #test(action) {
+    if (!game.user?.isGM) return ui.notifications?.warn?.("Cassette Deck: эти настройки может проверять только GM.");
     const form = this.element.querySelector("[data-cd-button-sfx-form]");
     if (!form) return ui.notifications.warn("Cassette Deck: форма настроек не найдена.");
     const formData = new FormData(form);
@@ -327,6 +333,7 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
   }
 
   #browse(row) {
+    if (!game.user?.isGM) return ui.notifications?.warn?.("Cassette Deck: эти настройки может менять только GM.");
     const input = row?.querySelector?.("[data-sfx-path]");
     if (!input) return;
     const picker = foundry.applications?.apps?.FilePicker;
@@ -375,7 +382,14 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
   }
 
   async close(options = {}) {
-    if (!this.#closingApproved && !await this.#confirmDiscard()) return this;
+    if (!options?.forceClose && !this.#closingApproved) {
+      if (this.#confirmingClose) return this;
+      this.#confirmingClose = true;
+      let confirmed;
+      try { confirmed = await this.#confirmDiscard(); }
+      finally { this.#confirmingClose = false; }
+      if (!confirmed) return this;
+    }
     this.#closingApproved = true;
     try { return await super.close(options); }
     finally { this.#closingApproved = false; }

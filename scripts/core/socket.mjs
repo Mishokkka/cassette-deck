@@ -180,7 +180,7 @@ class CassetteSocketService {
     }
   }
 
-  async broadcastTransportCommand(command = {}) {
+  async broadcastTransportCommand(command = {}, { awaitLocal = true } = {}) {
     if (!AuthorityService.isLocalAuthority) throw codedError("Only the active authority may broadcast transport commands.", "AUTHORITY_MISMATCH");
     this.init({ quiet: true });
     this.#lastBroadcastAt = getSharedNow();
@@ -193,7 +193,8 @@ class CassetteSocketService {
         logger.warn("Socket transport broadcast failed; world-state hook remains authoritative.", error);
       }
     }
-    await localPromise;
+    if (awaitLocal) await localPromise;
+    else void localPromise.catch((error) => logger.warn("Local transport apply failed.", error));
     return { ok: true };
   }
 
@@ -226,7 +227,7 @@ class CassetteSocketService {
       const result = handler === SOCKETS.gmSelectCassette
         ? await gmSelectCassette({ requesterId, cassetteId: payload.cassetteId, trackId: payload.trackId })
         : await gmHandleTransportRequest({ ...payload, requesterId });
-      if (result?.command) await this.broadcastTransportCommand(result.command);
+      if (result?.command) await this.broadcastTransportCommand(result.command, { awaitLocal: requesterId === game.user.id });
       return result;
     } catch (error) {
       return formatErrorResult(error);

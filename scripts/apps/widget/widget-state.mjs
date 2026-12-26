@@ -54,16 +54,28 @@ export function effectiveDeckStateFromRuntime({ runtime = null, baseState = null
     ? Number(command.shuttleFromOffset)
     : (Number(command.offset ?? base.offset ?? 0) || 0);
   const playbackAnchor = command.anchorAt ?? issuedAt + (["seek", "cue"].includes(String(command.action || "")) ? delayMs : 0);
+  const hasPath = Object.hasOwn(command, "path");
+  const hasCassetteId = Object.hasOwn(command, "cassetteId");
+  const hasTrackId = Object.hasOwn(command, "trackId");
+  const hasDuration = Object.hasOwn(command, "duration");
+  const isEject = String(command.action || "") === "eject";
+  const nextCassetteId = isEject ? null : (hasCassetteId ? command.cassetteId : (base.cassetteId ?? null));
+  const nextTrackId = isEject
+    ? null
+    : (shuttleActive
+      ? (command.shuttleSourceTrackId ?? (hasTrackId ? command.trackId : (base.trackId ?? null)))
+      : (hasTrackId ? command.trackId : (base.trackId ?? null)));
+  const nextTrackPath = isEject ? null : (hasPath ? command.path : base.trackPath);
+  const nextDuration = isEject ? null : (hasDuration ? command.duration : (base.duration ?? null));
   return {
     ...base,
     seq: Math.max(baseSeq, commandSeq),
     status,
-    trackPath: command.path ?? base.trackPath,
+    trackPath: nextTrackPath,
+    duration: nextDuration,
     playbackRate: command.playbackRate ?? base.playbackRate,
-    cassetteId: command.cassetteId ?? base.cassetteId ?? null,
-    trackId: shuttleActive
-      ? (command.shuttleSourceTrackId ?? command.trackId ?? base.trackId ?? null)
-      : (command.trackId ?? base.trackId ?? null),
+    cassetteId: nextCassetteId,
+    trackId: nextTrackId,
     offset,
     volume: command.volume ?? base.volume ?? 0.8,
     lidOpen: command.lidOpen ?? base.lidOpen ?? false,

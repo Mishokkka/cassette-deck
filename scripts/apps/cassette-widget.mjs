@@ -258,7 +258,12 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     if (id === "play") return state.status === "playing";
     if (id === "pause") return state.status === "paused";
     if (id === "stop") return state.status === "stopped";
-    if (id === "open") return Boolean(state.lidOpen);
+    if (id === "open") {
+      const canBrowseUnlocked = Boolean(game.user?.isGM || canUseControl("browseUnlocked", game.user));
+      const canSelectCassette = Boolean(game.user?.isGM || canUseControl("selectCassette", game.user));
+      if (canBrowseUnlocked && !canSelectCassette) return Boolean(getWidgetState().browserOpen);
+      return Boolean(state.lidOpen);
+    }
     return false;
   }
 
@@ -685,16 +690,26 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     if (!this.element) return;
     const drawer = this.element.querySelector(".cd-library-drawer");
     if (drawer) {
+      const canBrowse = Boolean(game.user?.isGM || canUseControl("browseUnlocked", game.user));
       const rows = [...drawer.querySelectorAll("[data-cassette-id]")];
-      const visible = getCassetteSummaries({ visibleTo: game.user });
+      const visible = canBrowse ? getCassetteSummaries({ visibleTo: game.user }) : [];
+      const visibleById = new Map(visible.map((entry) => [entry.id, entry]));
+      for (const row of rows) {
+        const entry = visibleById.get(row.dataset.cassetteId);
+        row.hidden = !entry;
+        if (entry) {
+          row.title = entry.title;
+          const titleNode = row.querySelector(".cd-widget-cassette__title");
+          if (titleNode) titleNode.textContent = entry.title;
+        }
+      }
+      if (!canBrowse) {
+        drawer.classList.remove("is-open");
+        drawer.hidden = true;
+        drawer.inert = true;
+      }
       if (rows.length !== visible.length || rows.some((row, index) => row.dataset.cassetteId !== visible[index].id)) {
         this.requestRender();
-      } else {
-        rows.forEach((row, index) => {
-          row.title = visible[index].title;
-          const titleNode = row.querySelector(".cd-widget-cassette__title");
-          if (titleNode) titleNode.textContent = row.title;
-        });
       }
     }
     this.#syncDomFromState();
@@ -708,6 +723,22 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     const cassette = state.cassetteId ? getCassetteById(state.cassetteId) : null;
     const track = cassette?.tracks?.find?.(entry => entry.id === state.trackId) ?? null;
     const canViewCassette = Boolean(cassette && (game.user?.isGM || isCassetteVisibleToUser(cassette, game.user)));
+    const canBrowse = Boolean(game.user?.isGM || canUseControl("browseUnlocked", game.user));
+    const drawer = root.querySelector(".cd-library-drawer");
+    if (drawer) {
+      if (!canBrowse) {
+        drawer.classList.remove("is-open");
+        drawer.hidden = true;
+        drawer.inert = true;
+      } else {
+        const visibleIds = new Set(getCassetteSummaries({ visibleTo: game.user }).map((entry) => entry.id));
+        for (const row of drawer.querySelectorAll("[data-cassette-id]")) {
+          row.hidden = !visibleIds.has(row.dataset.cassetteId);
+        }
+      }
+    }
+    const libToggle = root.querySelector('[data-action="toggle-widget-library"]');
+    if (libToggle && !canBrowse) libToggle.hidden = true;
     const transcriptText = canViewCassette ? String(track?.transcript ?? "").trim() : "";
     const hasTranscript = Boolean(transcriptText);
     this.#transcriptTrackKey = `${cassette?.id ?? ""}:${track?.id ?? ""}:${canViewCassette ? "1" : "0"}`;
@@ -761,10 +792,13 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     };
     const titleBox = root.querySelector("[data-cd-cassette-title]");
     const titleWasHidden = Boolean(titleBox?.hidden);
+    const canBrowseUnlocked = Boolean(game.user?.isGM || canUseControl("browseUnlocked", game.user));
+    const canSelectCassette = Boolean(game.user?.isGM || canUseControl("selectCassette", game.user));
+    const canCloseLid = canSelectCassette;
     hidden(".cd-player-shell__lid--open", !state.lidOpen);
     hidden(".cd-player-shell__lid--closed", state.lidOpen);
-    hidden('.cd-library-drawer [data-action="close-lid"]', !state.lidOpen);
-    hidden('.cd-library-drawer [data-action="open-lid"]', state.lidOpen);
+    hidden('.cd-library-drawer [data-action="close-lid"]', !canSelectCassette || !state.lidOpen);
+    hidden('.cd-library-drawer [data-action="open-lid"]', !canSelectCassette || state.lidOpen);
     hidden('.cd-library-drawer [data-action="transport-eject"]', !cassette);
     hidden(".cd-player-shell__cassette-layer", !cassette);
     hidden("[data-cd-cassette-title]", !cassette);
@@ -813,9 +847,13 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     }
     const openButton = root.querySelector('[data-button-id="open"]');
     if (openButton) {
-      const canBrowseUnlocked = Boolean(game.user?.isGM || canUseControl("browseUnlocked", game.user));
-      const canCloseLid = Boolean(game.user?.isGM || canOpenWidget(game.user));
-      const openState = resolveOpenButtonState({ lidOpen: Boolean(state.lidOpen), canBrowseUnlocked, canCloseLid });
+      const openState = resolveOpenButtonState({
+        lidOpen: Boolean(state.lidOpen),
+        canBrowseUnlocked,
+        canSelectCassette,
+        canCloseLid,
+        localDrawerOpen: Boolean(widget.browserOpen)
+      });
       openButton.dataset.action = openState.action;
       openButton.title = openState.allowed ? openState.title : `${openState.title} · Нет доступа к этой кнопке`;
       const openImg = openButton.querySelector?.(".cd-shell-button__image");
@@ -826,8 +864,9 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
       else openButton.setAttribute?.("aria-disabled", "true");
     }
     const drawer = root.querySelector(".cd-library-drawer");
-    const open = Boolean(widget.browserOpen);
+    const open = Boolean(canBrowseUnlocked && widget.browserOpen);
     if (drawer) {
+      drawer.hidden = !canBrowseUnlocked;
       drawer.classList.toggle("is-open", open);
       this.#updateDrawerPlacement(drawer);
       drawer.inert = !open;
@@ -836,22 +875,18 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
       }
     }
     const toggle = root.querySelector('[data-action="toggle-widget-library"]');
-    toggle?.classList.toggle("is-active", open);
-    toggle?.setAttribute("aria-expanded", String(open));
+    if (toggle && toggle !== openButton) {
+      toggle.classList.toggle("is-active", open);
+      toggle.setAttribute("aria-expanded", String(open));
+    }
     const debug = Boolean(game.user?.isGM && widget.debugOverlay);
     const widgetRoot = root.matches?.("[data-cd-widget]") ? root : root.querySelector("[data-cd-widget]");
     widgetRoot?.classList.toggle("is-debug", debug);
-    root.querySelector('[data-action="toggle-debug-overlay"]')?.classList.toggle("is-active", debug);
+    const debugToggle = root.querySelector('[data-action="toggle-debug-overlay"]');
+    debugToggle?.classList.toggle("is-active", debug);
+    debugToggle?.setAttribute?.("aria-pressed", String(debug));
     const counter = root.querySelector("[data-cd-track-counter]");
     if (counter) counter.textContent = canViewCassette ? formatTrackCounter(cassette, track) : "--/--";
-    const ticker = root.querySelector("[data-cd-ticker]");
-    if (ticker) {
-      const nextTicker = !cassette
-        ? "Кассета не выбрана"
-        : (canViewCassette ? (track?.title || cassette.title) : "Скрытая запись");
-      if (ticker.textContent !== nextTicker) ticker.textContent = nextTicker;
-      this.#updateTickerOverflow();
-    }
     const transcriptText = canViewCassette ? String(track?.transcript ?? "").trim() : "";
     const hasTranscript = Boolean(transcriptText);
     const nextTrackKey = `${cassette?.id ?? ""}:${track?.id ?? ""}:${canViewCassette ? "1" : "0"}`;
@@ -862,6 +897,14 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
       transcriptBtn.hidden = !hasTranscript;
       transcriptBtn.classList?.toggle("is-active", hasTranscript && this.#transcriptOpen);
       transcriptBtn.setAttribute?.("aria-expanded", String(Boolean(hasTranscript && this.#transcriptOpen)));
+    }
+    const ticker = root.querySelector("[data-cd-ticker]");
+    if (ticker) {
+      const nextTicker = !cassette
+        ? "Кассета не выбрана"
+        : (canViewCassette ? (track?.title || cassette.title) : "Скрытая запись");
+      if (ticker.textContent !== nextTicker) ticker.textContent = nextTicker;
+      this.#updateTickerOverflow();
     }
     const transcript = root.querySelector("[data-cd-transcript]");
     if (transcript) {
@@ -918,12 +961,14 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
     if (!this.rendered || !this.element) return;
     const runtime = AudioEngine.getRuntimeState();
     const deckState = this.#effectiveDeckState(runtime);
+    const deckTrackPath = normalizeTrackPath(deckState.trackPath);
+    const runtimeMatchesPath = Boolean(deckTrackPath && normalizeTrackPath(runtime?.path) === deckTrackPath);
     const duration = normalizeDuration(deckState.duration)
-      ?? PreloadService.getCachedDuration(deckState.trackPath)
-      ?? normalizeDuration(runtime?.duration);
+      ?? (deckTrackPath ? PreloadService.getCachedDuration(deckTrackPath) : null)
+      ?? (runtimeMatchesPath ? normalizeDuration(runtime?.duration) : null);
     const useRuntime = deckState.status === "playing" && runtime.playing && !isShuttling(runtime.command)
       && normalizeDuration(runtime.duration) > 0
-      && normalizeTrackPath(runtime.path) === normalizeTrackPath(deckState.trackPath);
+      && runtimeMatchesPath;
     const offset = useRuntime ? clampOffset(runtime.currentTime, duration) : clampOffset(estimateOffset(deckState), duration);
 
     this.#updateTimeSlots("current", formatTime(offset));
@@ -950,10 +995,14 @@ export class CassetteWidget extends HandlebarsApplicationMixin(ApplicationV2) {
   #resolveDuration(track = null, runtime = null) {
     const trackDuration = normalizeDuration(track?.duration);
     if (trackDuration !== null) return trackDuration;
-    const cachedDuration = PreloadService.getCachedDuration(track?.path);
+    const trackPath = normalizeTrackPath(track?.path);
+    if (!trackPath) return null;
+    const cachedDuration = PreloadService.getCachedDuration(trackPath);
     if (cachedDuration !== null) return cachedDuration;
-    const runtimeDuration = normalizeDuration(runtime?.duration);
-    if (runtimeDuration !== null) return runtimeDuration;
+    if (normalizeTrackPath(runtime?.path) === trackPath) {
+      const runtimeDuration = normalizeDuration(runtime?.duration);
+      if (runtimeDuration !== null) return runtimeDuration;
+    }
     return null;
   }
 

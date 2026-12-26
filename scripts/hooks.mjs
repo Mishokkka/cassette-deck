@@ -25,6 +25,18 @@ function rerenderIfRendered(app) {
   else app.render({ force: true });
 }
 
+function rerenderDiagnosticsIfAllowed() {
+  if (!game.user?.isGM) return;
+  rerenderIfRendered(getDiagnosticsApp());
+}
+
+function closeGmAppsIfNotGM() {
+  if (game.user?.isGM) return;
+  for (const app of [getLibraryApp(), getPermissionsApp(), getDiagnosticsApp(), getButtonSfxApp()]) {
+    if (app?.rendered) void app.close?.({ forceClose: true });
+  }
+}
+
 async function broadcastResult(result, label) {
   if (!result?.ok || !result.command || !AuthorityService.isLocalAuthority) return;
   try {
@@ -91,7 +103,7 @@ export function registerHooks() {
     }
     getWidget()?.refreshLibrary?.();
     getLibraryApp()?.handleExternalLibraryChange?.(library);
-    rerenderIfRendered(getDiagnosticsApp());
+    rerenderDiagnosticsIfAllowed();
   });
 
   Hooks.on(HOOKS.deckStateChanged, (deckState) => {
@@ -111,10 +123,11 @@ export function registerHooks() {
       PreloadService.invalidateWarm("deck-state-track-changed");
       void PreloadService.warmFromCurrentContext({ reason: "deck-state-track-changed" });
     }
-    rerenderIfRendered(getDiagnosticsApp());
+    rerenderDiagnosticsIfAllowed();
   });
 
   Hooks.on(HOOKS.permissionsChanged, () => {
+    closeGmAppsIfNotGM();
     const widget = getWidget();
     if (widget && !canOpenWidget(game.user)) void closeWidget();
     else {
@@ -122,15 +135,17 @@ export function registerHooks() {
       rerenderIfRendered(widget);
     }
     if (ui.controls?.rendered !== false) ui.controls?.render?.({ reset: true });
-    const permissionsApp = getPermissionsApp();
-    if (typeof permissionsApp?.handleExternalChange === "function") permissionsApp.handleExternalChange();
-    else rerenderIfRendered(permissionsApp);
-    rerenderIfRendered(getDiagnosticsApp());
+    if (game.user?.isGM) {
+      const permissionsApp = getPermissionsApp();
+      if (typeof permissionsApp?.handleExternalChange === "function") permissionsApp.handleExternalChange();
+      else rerenderIfRendered(permissionsApp);
+    }
+    rerenderDiagnosticsIfAllowed();
   });
 
   Hooks.on(HOOKS.transportSfxChanged, () => {
-    getButtonSfxApp()?.handleExternalChange?.();
-    rerenderIfRendered(getDiagnosticsApp());
+    if (game.user?.isGM) getButtonSfxApp()?.handleExternalChange?.();
+    rerenderDiagnosticsIfAllowed();
   });
 
   Hooks.on(HOOKS.audioRuntimeChanged, (runtime = {}) => {
@@ -140,7 +155,7 @@ export function registerHooks() {
       getLibraryApp()?.refreshPreviewVolume?.();
     }
     const widget = getWidget();
-    rerenderIfRendered(getDiagnosticsApp());
+    rerenderDiagnosticsIfAllowed();
     if (!widget?.rendered) return;
 
     const action = runtime?.command?.action;
@@ -190,11 +205,12 @@ export function registerHooks() {
     if (!changes || (!("role" in changes) && !("active" in changes))) return;
     SyncService.refreshAuthority({ reason: "user-activity" });
     if ("role" in changes) {
+      closeGmAppsIfNotGM();
       Hooks.callAll(HOOKS.permissionsChanged);
     } else if ("active" in changes) {
-      getPermissionsApp()?.handleExternalChange?.();
+      if (game.user?.isGM) getPermissionsApp()?.handleExternalChange?.();
     }
-    getLibraryApp()?.refreshUsers?.();
+    if (game.user?.isGM) getLibraryApp()?.refreshUsers?.();
   });
 
   logger.log("Hooks registered.");

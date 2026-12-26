@@ -2,7 +2,7 @@ import { SETTINGS } from "../core/constants.mjs";
 import { getDeckState, getSetting } from "../core/settings.mjs";
 import { logger } from "../core/logger.mjs";
 import { normalizeDuration, resolveFoundryAudioPath } from "../core/utils.mjs";
-import { getCassetteById, getVisibleTrackSummaries } from "./library-service.mjs";
+import { getVisibleCassetteById, getVisibleTrackSummaries } from "./library-service.mjs";
 
 const DEFAULT_METADATA_TIMEOUT_MS = 4500;
 const DEFAULT_MAX_ENTRIES = 40;
@@ -13,6 +13,7 @@ export class PreloadService {
   static #warmInfo = null;
   static #lastWarmSummary = null;
   static #warmGeneration = 0;
+  static #cacheClearGeneration = 0;
   static #stats = { hits: 0, misses: 0, timeouts: 0, errors: 0, evicted: 0, cancelled: 0, obsolete: 0 };
 
   static #makeWarmSummary(overrides = {}) {
@@ -44,20 +45,44 @@ export class PreloadService {
     const path = String(track.path).trim();
     if (!path) return { ok: false, reason: "track has empty audio path" };
 
+    const startClearGen = this.#cacheClearGeneration;
+    const expectedWarmGen = Number.isFinite(Number(options.warmGeneration)) ? Number(options.warmGeneration) : null;
+    const isInvalidated = () => startClearGen !== this.#cacheClearGeneration
+      || (expectedWarmGen !== null && expectedWarmGen !== this.#warmGeneration);
+
     const cached = this.#cache.get(path);
     if (cached) {
       cached.lastAccessed = Date.now();
       if (cached.promise && cached.status === "loading") await cached.promise.catch(() => null);
+      if (isInvalidated()) return { ok: false, path, status: "cancelled", reason: "preload cache invalidated" };
+      const latest = this.#cache.get(path);
+      if (latest && latest !== cached) {
+        if (latest.promise && latest.status === "loading") await latest.promise.catch(() => null);
+        if (isInvalidated()) return { ok: false, path, status: "cancelled", reason: "preload cache invalidated" };
+        const latestFailed = ["error", "timeout", "cancelled", "obsolete"].includes(latest.status) || latest.ok === false;
+        if (!latestFailed || options.retryFailed === false) {
+          this.#stats.hits += 1;
+          return latest;
+        }
+      }
+      const current = this.#cache.get(path);
       const failed = ["error", "timeout", "cancelled", "obsolete"].includes(cached.status) || cached.ok === false;
       const retryFailed = options.retryFailed !== false;
       if (!failed || !retryFailed) {
         this.#stats.hits += 1;
         return cached;
       }
-      this.#releaseEntry(cached);
-      this.#cache.delete(path);
+      if (current === cached) {
+        this.#releaseEntry(cached, { countEvicted: false });
+        this.#cache.delete(path);
+      } else if (current && current.status === "loading") {
+        await current.promise?.catch(() => null);
+        if (isInvalidated()) return { ok: false, path, status: "cancelled", reason: "preload cache invalidated" };
+        return current;
+      }
     }
 
+    if (isInvalidated()) return { ok: false, path, status: "cancelled", reason: "preload cache invalidated" };
     this.#stats.misses += 1;
     this.#enforceCacheLimit({ reserve: 1 });
 
@@ -122,21 +147,14 @@ export class PreloadService {
     const unique = uniqueTracks(tracks, max);
     const results = new Array(unique.length);
     let cursor = 0;
-    let cancelled = 0;
+    let attempted = 0;
 
     const worker = async () => {
       while (cursor < unique.length) {
-        if (!shouldContinue()) {
-          cancelled += 1;
-          return;
-        }
+        if (!shouldContinue()) return;
         const index = cursor;
         cursor += 1;
-        if (!shouldContinue()) {
-          results[index] = { ok: true, status: "obsolete", reason: "warm invalidated before preload" };
-          this.#stats.obsolete += 1;
-          continue;
-        }
+        attempted += 1;
         results[index] = await this.preloadTrack(unique[index], { ...options, warmGeneration });
       }
     };
@@ -144,22 +162,27 @@ export class PreloadService {
     const workerCount = Math.min(concurrency, unique.length);
     if (workerCount > 0) await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
-    this.#lastWarmSummary = this.#makeWarmSummary({
+    const skipped = Math.max(0, unique.length - attempted);
+    const summary = this.#makeWarmSummary({
       reason: options.reason ?? null,
       strategy: options.strategy ?? null,
       requested: tracks.length,
-      attempted: unique.length,
+      attempted,
       ready: results.filter((entry) => entry?.status === "ready").length,
       loading: results.filter((entry) => entry?.status === "loading").length,
       timeout: results.filter((entry) => entry?.status === "timeout").length,
       errors: results.filter((entry) => entry?.status === "error").length,
-      obsolete: results.filter((entry) => entry?.status === "obsolete").length + cancelled,
-      cancelled,
+      obsolete: results.filter((entry) => entry?.status === "obsolete").length + skipped,
+      cancelled: skipped,
+      superseded: warmGeneration !== null && warmGeneration !== this.#warmGeneration,
       concurrency: workerCount,
       durationMs: Date.now() - startedAt,
       generation: warmGeneration ?? this.#warmGeneration,
       cacheSize: this.#cache.size
     });
+    if (warmGeneration === null || warmGeneration === this.#warmGeneration) {
+      this.#lastWarmSummary = summary;
+    }
 
     return results;
   }
@@ -171,7 +194,11 @@ export class PreloadService {
       return this.#lastWarmSummary;
     }
 
-    if (force) this.#warmGeneration += 1;
+    if (force) {
+      const previousGeneration = this.#warmGeneration;
+      this.#warmGeneration += 1;
+      this.#cancelLoadingWarmEntries(previousGeneration);
+    }
     if (this.#warmInfo && this.#warmInfo.generation === this.#warmGeneration) return this.#warmInfo.promise;
 
     const startedAt = Date.now();
@@ -191,16 +218,19 @@ export class PreloadService {
           shouldContinue: () => generation === this.#warmGeneration
         });
 
+        const attemptedEntries = results.filter(Boolean);
+        const skipped = Math.max(0, results.length - attemptedEntries.length);
         const summary = this.#makeWarmSummary({
           reason,
           strategy,
           requested: tracks.length,
-          attempted: results.length,
-          ready: results.filter((entry) => entry?.status === "ready").length,
-          loading: results.filter((entry) => entry?.status === "loading").length,
-          timeout: results.filter((entry) => entry?.status === "timeout").length,
-          errors: results.filter((entry) => entry?.status === "error").length,
-          obsolete: results.filter((entry) => entry?.status === "obsolete").length,
+          attempted: attemptedEntries.length,
+          ready: attemptedEntries.filter((entry) => entry?.status === "ready").length,
+          loading: attemptedEntries.filter((entry) => entry?.status === "loading").length,
+          timeout: attemptedEntries.filter((entry) => entry?.status === "timeout").length,
+          errors: attemptedEntries.filter((entry) => entry?.status === "error").length,
+          obsolete: attemptedEntries.filter((entry) => entry?.status === "obsolete").length + skipped,
+          cancelled: skipped,
           superseded: generation !== this.#warmGeneration,
           cacheSize: this.#cache.size,
           concurrency: Math.min(concurrency, results.length),
@@ -221,7 +251,7 @@ export class PreloadService {
 
   static async warmSelectedCassette({ includeNext = getSetting(SETTINGS.preloadNextTrack), reason = "selected-cassette" } = {}) {
     const deckState = getDeckState();
-    const cassette = deckState.cassetteId ? getCassetteById(deckState.cassetteId) : null;
+    const cassette = deckState.cassetteId ? getVisibleCassetteById(deckState.cassetteId, game.user) : null;
     if (!cassette) return [];
 
     const tracks = includeNext ? getCurrentAndNextTracks(cassette, deckState.trackId) : [getCurrentTrack(cassette, deckState.trackId)];
@@ -253,6 +283,12 @@ export class PreloadService {
   static getCachedDuration(path) {
     const cached = this.getCached(path);
     return normalizeDuration(cached?.duration);
+  }
+
+  static peekCachedDuration(path) {
+    const key = String(path || "").trim();
+    if (!key) return null;
+    return normalizeDuration(this.#cache.get(key)?.duration);
   }
 
   static getState() {
@@ -293,7 +329,8 @@ export class PreloadService {
   }
 
   static clear() {
-    for (const entry of this.#cache.values()) this.#releaseEntry(entry);
+    this.#cacheClearGeneration += 1;
+    for (const entry of this.#cache.values()) this.#releaseEntry(entry, { countEvicted: false });
 
     this.#cache.clear();
     this.#lastWarmSummary = null;
@@ -303,7 +340,7 @@ export class PreloadService {
 
   static #resolveTracksForStrategy(strategy, { max = this.#getMaxEntries() } = {}) {
     const deckState = getDeckState();
-    const cassette = deckState.cassetteId ? getCassetteById(deckState.cassetteId) : null;
+    const cassette = deckState.cassetteId ? getVisibleCassetteById(deckState.cassetteId, game.user) : null;
     const includeNext = Boolean(getSetting(SETTINGS.preloadNextTrack));
 
     if (strategy === "current") {
@@ -355,7 +392,7 @@ export class PreloadService {
       }
 
       if (!oldestKey || !oldestEntry) break;
-      this.#releaseEntry(oldestEntry);
+      this.#releaseEntry(oldestEntry, { countEvicted: true });
       this.#cache.delete(oldestKey);
     }
   }
@@ -388,10 +425,10 @@ export class PreloadService {
     return count;
   }
 
-  static #releaseEntry(entry) {
+  static #releaseEntry(entry, { countEvicted = false } = {}) {
     try {
       entry?.cancel?.();
-      this.#stats.evicted += 1;
+      if (countEvicted) this.#stats.evicted += 1;
     } catch (_error) {
       // Cancellation is best effort.
     }
