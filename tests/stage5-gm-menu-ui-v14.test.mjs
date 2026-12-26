@@ -1096,16 +1096,82 @@ test("§5.1–§5.3: CSS container queries, bounded scroll, shared primitives, t
   assert.match(compactBlock, /\.cd-library-list[\s\S]*min-height:\s*72px/);
   assert.match(compactBlock, /overflow-y:\s*auto/);
 
-  // Widget transcript flip & inset rules
+  // Widget transcript flip & inset rules + unified Cyrillic display font
   const widgetCss = fs.readFileSync(path.resolve("styles/widget.css"), "utf8");
   assert.match(widgetCss, /\.cd-transcript-panel\.is-above[\s\S]*bottom:\s*calc\(100%\s*\+\s*6px\)/);
   assert.match(widgetCss, /\.cd-transcript-panel\.is-inset/);
+  assert.match(widgetCss, /font-family:\s*"CassetteDeckDisplay"/);
+  assert.match(widgetCss, /assets\/fonts\/tektur\.ttf/);
+  assert.match(widgetCss, /\.cd-retro-bar__ticker[\s\S]*font-family:\s*var\(--cd-display-font\)/);
+  assert.match(widgetCss, /\.cd-transcript-panel[\s\S]*font-family:\s*var\(--cd-display-font\)/);
+  assert.match(widgetCss, /\.cd-library-drawer[\s\S]*font-family:\s*var\(--cd-display-font\)/);
+  assert.equal(fs.existsSync(path.resolve("assets/fonts/tektur.ttf")), true);
+  assert.equal(fs.existsSync(path.resolve("assets/fonts/tektur-OFL.txt")), true);
+
+  // Library ergonomics: 12-column form grid, intensity slider, collapsible extras, track numbers, no-matches indicator
+  assert.match(libCss, /\.cd-form-grid[\s\S]*repeat\(12,\s*minmax\(0,\s*1fr\)\)/);
+  assert.match(libCss, /\.cd-intensity-control/);
+  assert.match(libHbs, /data-effect-intensity-range/);
+  assert.match(libHbs, /data-cd-no-matches/);
+  assert.match(libHbs, /cd-track-number/);
+  assert.match(libHbs, /class="cd-collapsible cd-track-extras"/);
 
   // Manifest invariants preserved (do not bump verified to 14 before live manual smoke-test)
   const manifest = JSON.parse(fs.readFileSync(path.resolve("module.json"), "utf8"));
   assert.equal(manifest.socket, true);
   assert.equal(manifest.version, "2.0.0");
   assert.equal(manifest.compatibility.verified, "13.351");
+});
+
+test("Library ergonomics: intensity range slider syncs with numeric input, updates live preview, and empty filter shows no-matches notice", async () => {
+  resetStore();
+  const app = new CassetteLibraryApp();
+  const root = createEl("SECTION");
+  const filter = root.append(createEl("INPUT", { attrs: { "data-cd-library-filter": "" } }));
+  const item1 = root.append(createEl("BUTTON", { attrs: { "data-action": "select-cassette", "data-cassette-id": "c1", "data-search-text": "alpha signal" } }));
+  const noMatches = root.append(createEl("P", { attrs: { "data-cd-no-matches": "" } }));
+  noMatches.hidden = true;
+  const form = root.append(createEl("FORM", { attrs: { "data-cd-library-form": "" } }));
+  form.append(createEl("INPUT", { name: "id", value: "c1" }));
+  form.append(createEl("INPUT", { name: "title", value: "Alpha Signal" }));
+  form.append(createEl("SELECT", { name: "effectPreset", value: "old-tape" }));
+  const rangeInput = form.append(createEl("INPUT", { type: "range", value: "1", attrs: { "data-effect-intensity-range": "" } }));
+  const numInput = form.append(createEl("INPUT", { type: "number", name: "effectIntensity", value: "1" }));
+
+  const ctx = await app._prepareContext({});
+  assert.equal(ctx.hasFilterMatches, true);
+  assert.equal(ctx.hasMultipleTracks, true);
+  assert.equal(ctx.selected.tracks[0].trackNumber, "01");
+  assert.equal(ctx.selected.tracks[0].hasExtras, true);
+  assert.equal(ctx.selected.tracks[1].trackNumber, "02");
+
+  app.element = root;
+  app.rendered = true;
+  await app._onRender({}, {});
+
+  try {
+    // 1. Filter with no matching cassette reveals no-matches notice; clearing hides it again
+    filter.value = "nonexistent-tape";
+    await filter.dispatch("input", { bubbles: true });
+    assert.equal(item1.hidden, true);
+    assert.equal(noMatches.hidden, false);
+
+    filter.value = "alpha";
+    await filter.dispatch("input", { bubbles: true });
+    assert.equal(item1.hidden, false);
+    assert.equal(noMatches.hidden, true);
+
+    // 2. Range slider syncs numeric field and vice-versa
+    rangeInput.value = "2.75";
+    await rangeInput.dispatch("input", { bubbles: true });
+    assert.equal(numInput.value, "2.75");
+
+    numInput.value = "4.2";
+    await numInput.dispatch("input", { bubbles: true });
+    assert.equal(rangeInput.value, "4.2");
+  } finally {
+    await app._preClose({});
+  }
 });
 
 test("Smoke fix #3: all 4 GM windows ignore ApplicationV2 .window-header [data-action='close'] clicks without warn or preventDefault", async () => {

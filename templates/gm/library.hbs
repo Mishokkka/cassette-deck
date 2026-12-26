@@ -5,41 +5,48 @@
   {{else}}
     <aside class="cd-library__sidebar">
       <header class="cd-library__sidebar-head">
-        <div>
+        <div class="cd-library__sidebar-count">
           <p>{{cassettes.length}} в библиотеке</p>
         </div>
         <div class="cd-library__sidebar-actions">
-          <button type="button" class="cd-icon-button" data-action="import-library" title="Импорт JSON" aria-label="Импорт библиотеки из JSON">
+          <button type="button" class="cd-icon-button cd-icon-button--compact" data-action="import-library" title="Импорт JSON" aria-label="Импорт библиотеки из JSON">
             <i class="fa-solid fa-file-import"></i>
           </button>
-          <button type="button" class="cd-icon-button" data-action="export-library" title="Экспорт JSON" aria-label="Экспорт библиотеки в JSON">
+          <button type="button" class="cd-icon-button cd-icon-button--compact" data-action="export-library" title="Экспорт JSON" aria-label="Экспорт библиотеки в JSON">
             <i class="fa-solid fa-file-export"></i>
           </button>
-          <button type="button" class="cd-icon-button" data-action="normalize-sort" title="Нормализовать порядок" aria-label="Нормализовать порядок кассет">
+          <button type="button" class="cd-icon-button cd-icon-button--compact" data-action="normalize-sort" title="Нормализовать порядок" aria-label="Нормализовать порядок кассет">
             <i class="fa-solid fa-arrow-down-short-wide"></i>
           </button>
-          <button type="button" class="cd-icon-button" data-action="open-permissions" title="Права управления" aria-label="Открыть права управления">
+          <button type="button" class="cd-icon-button cd-icon-button--compact" data-action="open-permissions" title="Права управления" aria-label="Открыть права управления">
             <i class="fa-solid fa-user-lock"></i>
-          </button>
-          <button type="button" class="cd-icon-button" data-action="create-cassette" title="Создать кассету" aria-label="Создать новую кассету">
-            <i class="fa-solid fa-plus"></i>
           </button>
         </div>
       </header>
 
+      <div class="cd-library__toolbar">
+        {{#if hasCassettes}}
+          <label class="cd-library__search">
+            <input type="search" value="{{searchQuery}}" placeholder="Поиск кассеты…" aria-label="Поиск кассеты в библиотеке" data-cd-library-filter>
+          </label>
+        {{/if}}
+        <button type="button" class="cd-text-button cd-text-button--primary cd-library__create-btn" data-action="create-cassette" title="Создать новую кассету" aria-label="Создать новую кассету">
+          <i class="fa-solid fa-plus"></i>{{#unless hasCassettes}} Новая кассета{{/unless}}
+        </button>
+      </div>
+
       {{#if hasCassettes}}
-        <label class="cd-library__search">
-          <input type="search" value="{{searchQuery}}" placeholder="Поиск кассеты…" aria-label="Поиск кассеты в библиотеке" data-cd-library-filter>
-        </label>
         <div class="cd-library-list">
           {{#each cassettes}}
             <button type="button" class="cd-library-list__item {{#if selected}}is-selected{{/if}}" data-action="select-cassette" data-cassette-id="{{id}}" data-search-text="{{searchText}}" {{#if hiddenByFilter}}hidden{{/if}}>
               <span class="cd-library-list__title">{{title}}</span>
               <span class="cd-library-list__meta">
+                <span class="cd-status-dot {{#if discovered}}is-discovered{{else}}is-hidden{{/if}}" aria-hidden="true"></span>
                 {{#if discovered}}найдена{{else}}скрыта{{/if}} · {{trackCount}} дор.
               </span>
             </button>
           {{/each}}
+          <p class="cd-empty-note cd-library__no-matches" data-cd-no-matches {{#if hasFilterMatches}}hidden{{/if}}>Ничего не найдено.</p>
         </div>
       {{else}}
         <p class="cd-empty-note">Пока нет кассет. Создай первую.</p>
@@ -66,24 +73,23 @@
           <input type="hidden" name="id" value="{{selected.id}}">
 
           <header class="cd-editor-head">
-            <div>
-              <h2>{{selected.title}}</h2>
-              <p>ID: <code>{{selected.id}}</code></p>
+            <div class="cd-editor-head__title">
+              <h2 title="ID: {{selected.id}}">{{selected.title}}</h2>
             </div>
             <div class="cd-editor-head__actions">
-              <button type="button" class="cd-icon-button" data-action="move-cassette-up" title="Поднять кассету" aria-label="Поднять кассету" {{#unless canMoveCassetteUp}}disabled{{/unless}}>
+              <button type="button" class="cd-icon-button" data-action="move-cassette-up" title="Поднять кассету в списке" aria-label="Поднять кассету" {{#unless canMoveCassetteUp}}disabled{{/unless}}>
                 <i class="fa-solid fa-arrow-up"></i>
               </button>
-              <button type="button" class="cd-icon-button" data-action="move-cassette-down" title="Опустить кассету" aria-label="Опустить кассету" {{#unless canMoveCassetteDown}}disabled{{/unless}}>
+              <button type="button" class="cd-icon-button" data-action="move-cassette-down" title="Опустить кассету в списке" aria-label="Опустить кассету" {{#unless canMoveCassetteDown}}disabled{{/unless}}>
                 <i class="fa-solid fa-arrow-down"></i>
               </button>
-              <button type="button" class="cd-text-button" data-action="duplicate-cassette">
-                <i class="fa-solid fa-copy"></i> Дублировать
+              <button type="button" class="cd-icon-button" data-action="duplicate-cassette" title="Дублировать кассету" aria-label="Дублировать кассету">
+                <i class="fa-solid fa-copy"></i>
               </button>
-              <button type="button" class="cd-text-button cd-text-button--danger" data-action="delete-cassette">
-                <i class="fa-solid fa-trash"></i> Удалить
+              <button type="button" class="cd-icon-button cd-icon-button--danger" data-action="delete-cassette" title="Удалить кассету" aria-label="Удалить кассету">
+                <i class="fa-solid fa-trash"></i>
               </button>
-              <button type="button" class="cd-text-button cd-text-button--primary {{#if isDirty}}is-dirty{{/if}}" data-action="save-cassette">
+              <button type="button" class="cd-text-button cd-text-button--primary {{#if isDirty}}is-dirty{{/if}}" data-action="save-cassette" title="Сохранить (Ctrl+S)">
                 <i class="fa-solid fa-floppy-disk"></i> Сохранить
                 <span class="cd-dirty-badge" data-cd-dirty-badge {{#unless isDirty}}hidden{{/unless}}>•</span>
               </button>
@@ -91,32 +97,22 @@
           </header>
 
           <section class="cd-form-grid">
-            <label class="cd-field">
+            <label class="cd-field cd-col-7">
               <span>Название</span>
               <input type="text" name="title" value="{{selected.title}}" autocomplete="off">
             </label>
 
-            <label class="cd-field cd-field--small">
-              <span>Сортировка</span>
-              <input type="number" name="sort" value="{{selected.sort}}" step="1">
-            </label>
-
-            <label class="cd-field">
-              <span>Шрифт названия на кассете</span>
-              <select name="labelFont">
-                {{#each labelFontChoices}}
-                  <option value="{{id}}" {{#if selected}}selected{{/if}}>{{label}}</option>
-                {{/each}}
-              </select>
-              <small>Используется для названия кассеты на бумажной наклейке. Длинное название переносится автоматически.</small>
-            </label>
-
-            <label class="cd-field cd-field--small cd-check-field">
+            <label class="cd-field cd-col-3 cd-check-field">
               <input type="checkbox" name="discovered" {{#if selected.discovered}}checked{{/if}}>
               <span>Найдена игроками</span>
             </label>
 
-            <label class="cd-field">
+            <label class="cd-field cd-col-2">
+              <span>Порядок</span>
+              <input type="number" name="sort" value="{{selected.sort}}" step="1">
+            </label>
+
+            <label class="cd-field cd-col-6">
               <span>Доступ</span>
               <select name="accessMode">
                 {{#each accessModes}}
@@ -125,19 +121,13 @@
               </select>
             </label>
 
-            <label class="cd-field">
-              <span>Эффект</span>
-              <select name="effectPreset">
-                {{#each presetChoices}}
-                  <option value="{{id}}" {{#if selected}}selected{{/if}} {{#if disabled}}disabled{{/if}}>{{label}}</option>
+            <label class="cd-field cd-col-6">
+              <span>Шрифт на наклейке</span>
+              <select name="labelFont" title="Используется для названия кассеты на бумажной наклейке. Длинное название переносится автоматически.">
+                {{#each labelFontChoices}}
+                  <option value="{{id}}" {{#if selected}}selected{{/if}}>{{label}}</option>
                 {{/each}}
               </select>
-            </label>
-
-            <label class="cd-field cd-field--small">
-              <span>Сила эффекта</span>
-              <input type="number" name="effectIntensity" value="{{selected.effects.intensity}}" min="0" max="5" step="0.05">
-              <small>0 чисто · 1 умеренно · 3 сильно · 5 почти нечитаемо</small>
             </label>
 
             <section class="cd-field cd-field--full cd-access-users" data-cd-access-section="users" {{#unless showAccessUsers}}hidden{{/unless}}>
@@ -157,8 +147,6 @@
               {{/if}}
             </section>
 
-
-
             <section class="cd-field cd-field--full cd-access-users" data-cd-access-section="roles" {{#unless showAccessRoles}}hidden{{/unless}}>
               <span>Роли</span>
               <p>Список используется, когда доступ кассеты выставлен как «По ролям».</p>
@@ -176,17 +164,39 @@
               {{/if}}
             </section>
 
-            <label class="cd-field cd-field--full">
-              <span>Описание</span>
-              <textarea name="description" rows="4">{{selected.description}}</textarea>
+            <label class="cd-field cd-col-6">
+              <span>Эффект плёнки</span>
+              <select name="effectPreset">
+                {{#each presetChoices}}
+                  <option value="{{id}}" {{#if selected}}selected{{/if}} {{#if disabled}}disabled{{/if}}>{{label}}</option>
+                {{/each}}
+              </select>
             </label>
+
+            <div class="cd-field cd-col-6">
+              <label for="cd-effect-intensity">Сила эффекта</label>
+              <div class="cd-intensity-control">
+                <input type="range" min="0" max="5" step="0.05" value="{{selected.effects.intensity}}" aria-label="Ползунок силы эффекта" data-effect-intensity-range>
+                <input id="cd-effect-intensity" type="number" name="effectIntensity" value="{{selected.effects.intensity}}" min="0" max="5" step="0.05" title="0 чисто · 1 умеренно · 3 сильно · 5 почти нечитаемо">
+              </div>
+            </div>
+
+            <details class="cd-collapsible cd-field--full" {{#if selected.hasDescription}}open{{/if}}>
+              <summary class="cd-collapsible__summary">
+                <span>Заметки GM / описание</span>
+                {{#if selected.hasDescription}}<span class="cd-collapsible__badge">заполнено</span>{{/if}}
+              </summary>
+              <label class="cd-field cd-collapsible__body">
+                <textarea name="description" rows="2" placeholder="Служебное описание кассеты для GM (игрокам не показывается)…">{{selected.description}}</textarea>
+              </label>
+            </details>
           </section>
 
           <section class="cd-track-editor">
             <header class="cd-section-head">
               <div>
-                <h3>Дорожки</h3>
-                <p>Поддерживаются: ogg, oga, mp3, wav, flac, webm, m4a, aac. Remote URL пока намеренно запрещены.</p>
+                <h3>Дорожки <span class="cd-section-count">({{selected.tracks.length}})</span></h3>
+                <p>Поддерживаются: ogg, oga, mp3, wav, flac, webm, m4a, aac. Remote URL запрещены.</p>
               </div>
               <button type="button" class="cd-text-button" data-action="add-track">
                 <i class="fa-solid fa-plus"></i> Добавить дорожку
@@ -199,7 +209,11 @@
                   <article class="cd-track-row {{#if pathIsInvalid}}is-invalid{{/if}}" data-track-row data-track-id="{{id}}">
                     <div class="cd-track-row__top">
                       <label class="cd-field">
-                        <span>Название дорожки {{#if durationLabel}}<span class="cd-track-duration" title="Известная длительность">{{durationLabel}}</span>{{/if}}</span>
+                        <span class="cd-track-row__heading">
+                          <span class="cd-track-number">#{{trackNumber}}</span>
+                          Название дорожки
+                          {{#if durationLabel}}<span class="cd-track-duration" title="Известная длительность">{{durationLabel}}</span>{{/if}}
+                        </span>
                         <input type="text" data-track-field="title" value="{{title}}" autocomplete="off">
                       </label>
                       <div class="cd-track-row__actions">
@@ -230,18 +244,35 @@
 
                     <p class="cd-warning" id="cd-track-warning-{{id}}" data-track-warning {{#unless pathIsInvalid}}hidden{{/unless}}>Путь выглядит небезопасно или имеет неподдержиемое расширение.</p>
 
-                    <label class="cd-field">
-                      <span>Теги</span>
-                      <input type="text" data-track-field="tags" value="{{tagText}}" autocomplete="off" placeholder="lore, npc, music">
-                    </label>
+                    <details class="cd-collapsible cd-track-extras" {{#if hasExtras}}open{{/if}}>
+                      <summary class="cd-collapsible__summary">
+                        <span>Транскрипт и теги</span>
+                        {{#if hasTranscript}}<span class="cd-collapsible__badge">транскрипт</span>{{/if}}
+                        {{#if hasTags}}<span class="cd-collapsible__badge">теги</span>{{/if}}
+                      </summary>
+                      <div class="cd-track-extras__body">
+                        <label class="cd-field">
+                          <span>Теги</span>
+                          <input type="text" data-track-field="tags" value="{{tagText}}" autocomplete="off" placeholder="lore, npc, music">
+                        </label>
 
-                    <label class="cd-field">
-                      <span>Транскрипт / заметки</span>
-                      <textarea data-track-field="transcript" rows="3">{{transcript}}</textarea>
-                    </label>
+                        <label class="cd-field">
+                          <span>Транскрипт / заметки</span>
+                          <textarea data-track-field="transcript" rows="3" placeholder="Текст расшифровки, который увидят игроки по кнопке на плеере…">{{transcript}}</textarea>
+                        </label>
+                      </div>
+                    </details>
                   </article>
                 {{/each}}
               </div>
+
+              {{#if hasMultipleTracks}}
+                <div class="cd-track-editor__footer">
+                  <button type="button" class="cd-text-button" data-action="add-track">
+                    <i class="fa-solid fa-plus"></i> Добавить ещё дорожку
+                  </button>
+                </div>
+              {{/if}}
             {{else}}
               <p class="cd-empty-note">У кассеты нет дорожек.</p>
             {{/if}}

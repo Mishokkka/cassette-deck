@@ -116,25 +116,28 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
     const selectedIndex = cassettes.findIndex((cassette) => cassette.id === this.#selectedCassetteId);
     const searchNeedle = this.#searchQuery.trim().toLowerCase();
     this.#renderedRevision = library.revision;
+    const cassetteItems = cassettes.map((cassette) => {
+      const searchText = this.#buildCassetteSearchText(cassette);
+      return {
+        id: cassette.id,
+        title: cassette.title,
+        discovered: Boolean(cassette.discovered),
+        selected: cassette.id === this.#selectedCassetteId,
+        trackCount: Array.isArray(cassette.tracks) ? cassette.tracks.length : 0,
+        searchText,
+        hiddenByFilter: Boolean(searchNeedle) && !searchText.includes(searchNeedle)
+      };
+    });
 
     return {
       ...context,
       moduleTitle: MODULE_TITLE,
       isGM: game.user.isGM,
-      cassettes: cassettes.map((cassette) => {
-        const searchText = this.#buildCassetteSearchText(cassette);
-        return {
-          id: cassette.id,
-          title: cassette.title,
-          discovered: Boolean(cassette.discovered),
-          selected: cassette.id === this.#selectedCassetteId,
-          trackCount: Array.isArray(cassette.tracks) ? cassette.tracks.length : 0,
-          searchText,
-          hiddenByFilter: Boolean(searchNeedle) && !searchText.includes(searchNeedle)
-        };
-      }),
+      cassettes: cassetteItems,
+      hasFilterMatches: cassetteItems.some((item) => !item.hiddenByFilter),
       selected: decoratedSelected,
       hasCassettes: cassettes.length > 0,
+      hasMultipleTracks: Boolean((decoratedSelected?.tracks?.length ?? 0) > 1),
       searchQuery: this.#searchQuery,
       isDirty: this.#dirty,
       canMoveCassetteUp: selectedIndex > 0,
@@ -355,10 +358,15 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
   #applyLibraryFilter(rawQuery) {
     this.#searchQuery = String(rawQuery ?? "");
     const needle = this.#searchQuery.trim().toLowerCase();
+    let visibleCount = 0;
     for (const item of this.element?.querySelectorAll?.("[data-action='select-cassette']") ?? []) {
       const hay = String(item.dataset?.searchText ?? item.textContent ?? "").toLowerCase();
-      item.hidden = Boolean(needle) && !hay.includes(needle);
+      const hidden = Boolean(needle) && !hay.includes(needle);
+      item.hidden = hidden;
+      if (!hidden) visibleCount += 1;
     }
+    const noMatches = this.element?.querySelector?.("[data-cd-no-matches]");
+    if (noMatches) noMatches.hidden = visibleCount > 0;
   }
 
   #syncDirtyIndicator() {
@@ -448,14 +456,34 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
     return target;
   }
 
+  #syncIntensityInputs(target) {
+    const form = target?.closest?.("[data-cd-library-form]");
+    if (!form) return false;
+    if (target.matches?.("[data-effect-intensity-range]")) {
+      const num = form.querySelector?.("input[name='effectIntensity']");
+      if (num) num.value = String(target.value ?? "");
+      return true;
+    }
+    if (target.name === "effectIntensity") {
+      const range = form.querySelector?.("[data-effect-intensity-range]");
+      const parsed = Number(target.value);
+      if (range && Number.isFinite(parsed)) {
+        range.value = String(clampNumber(parsed, 0, 5, 1));
+      }
+      return true;
+    }
+    return false;
+  }
+
   #onFormInput = (event) => {
     if (event?.target?.matches?.("[data-cd-library-filter]")) {
       this.#applyLibraryFilter(event.target.value);
       return;
     }
+    const intensityChanged = this.#syncIntensityInputs(event?.target);
     const target = this.#syncDraftFromEvent(event);
     if (!target) return;
-    if (target.name === "effectPreset" || target.name === "effectIntensity") {
+    if (intensityChanged || target.name === "effectPreset" || target.name === "effectIntensity") {
       void this.#previewController.updateEffects(this.#draft?.effects ?? {});
     }
     if (target.matches?.("[data-track-field='path']")) {
@@ -474,10 +502,11 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
       this.#applyLibraryFilter(event.target.value);
       return;
     }
+    const intensityChanged = this.#syncIntensityInputs(event?.target);
     const target = this.#syncDraftFromEvent(event);
     if (!target) return;
     if (target.name === "accessMode") this.#updateAccessSectionVisibility();
-    if (target.name === "effectPreset" || target.name === "effectIntensity") {
+    if (intensityChanged || target.name === "effectPreset" || target.name === "effectIntensity") {
       void this.#previewController.updateEffects(this.#draft?.effects ?? {});
     }
     if (target.matches?.("[data-track-field='path']")) {
@@ -1149,18 +1178,26 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
   #decorateCassette(cassette) {
     const clone = foundry.utils.deepClone(cassette);
     clone.label = normalizeCassetteLabel(clone.label ?? {});
+    clone.hasDescription = Boolean(String(clone.description || "").trim());
     const tracks = clone.tracks ?? [];
     clone.tracks = tracks.map((track, index) => {
       const knownDuration = normalizeDuration(track.duration)
         ?? (track.path ? PreloadService.getCachedDuration(track.path) : null);
+      const tagText = Array.isArray(track.tags) ? track.tags.join(", ") : String(track.tags || "");
+      const hasTranscript = Boolean(String(track.transcript || "").trim());
+      const hasTags = Boolean(tagText.trim());
       return {
         ...track,
+        trackNumber: String(index + 1).padStart(2, "0"),
         isFirst: index === 0,
         isLast: index === tracks.length - 1,
         durationLabel: knownDuration ? formatTrackDuration(knownDuration) : "",
         isPreviewing: this.#previewController.isPreviewingTrack(clone.id, track.id),
         pathIsInvalid: Boolean(track.path) && !isSafeAudioPath(track.path, { allowRemote: false }),
-        tagText: Array.isArray(track.tags) ? track.tags.join(", ") : String(track.tags || "")
+        tagText,
+        hasTranscript,
+        hasTags,
+        hasExtras: hasTranscript || hasTags
       };
     });
     return clone;

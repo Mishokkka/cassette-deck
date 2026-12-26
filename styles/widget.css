@@ -6,6 +6,14 @@
   font-display: swap;
 }
 
+@font-face {
+  font-family: "CassetteDeckDisplay";
+  src: url("../assets/fonts/tektur.ttf") format("truetype");
+  font-weight: 400 900;
+  font-style: normal;
+  font-display: swap;
+}
+
 .cd-widget-app {
   position: fixed;
   left: 24px;
@@ -35,11 +43,13 @@
 .cd-widget--v2 {
   --cd-accent: #d9a441;
   --cd-border: rgba(220, 190, 120, 0.35);
+  --cd-display-font: "CassetteDeckDisplay", "Courier New", monospace;
+  --cd-digit-font: "CassetteDeckDigital7", "CassetteDeckDisplay", "Courier New", monospace;
   width: 100%;
   background: transparent;
   color: var(--cd-text);
   box-shadow: none;
-  font-family: var(--cd-font);
+  font-family: var(--cd-display-font);
   overflow: visible;
 }
 
@@ -135,7 +145,7 @@
   padding: 0.08em 0.42em;
   overflow: hidden;
   color: rgba(28, 24, 18, 0.88);
-  font-family: var(--cd-cassette-label-font, var(--cd-font));
+  font-family: var(--cd-cassette-label-font, var(--cd-display-font));
   font-size: calc(16px * var(--cd-player-scale, 1));
   font-weight: 700;
   line-height: 1.06;
@@ -240,7 +250,7 @@
   overflow: hidden;
   padding: 0 2.5%;
   color: #c98355;
-  font-family: "CassetteDeckDigital7", "Digital-7", "Courier New", monospace;
+  font-family: var(--cd-digit-font);
   font-size: calc(12.8px * var(--cd-player-scale, 1));
   font-weight: 400;
   line-height: 0.86;
@@ -410,6 +420,7 @@
   border-radius: 14px;
   background: linear-gradient(180deg, rgba(28, 26, 22, 0.96), rgba(12, 12, 12, 0.96));
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
+  font-family: var(--cd-display-font);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -529,8 +540,10 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-family: var(--cd-display-font);
   font-size: 12px;
-  font-weight: 700;
+  font-weight: 600;
+  letter-spacing: 0.02em;
 }
 
 .cd-empty-note {
@@ -623,6 +636,8 @@
   min-width: 0 !important;
   min-height: 24px !important;
   padding: 3px 7px !important;
+  font-family: var(--cd-display-font);
+  letter-spacing: 0.02em;
 }
 
 .cd-retro-bar {
@@ -649,7 +664,7 @@
   border-radius: 3px;
   background: #0c1611;
   color: #7ee3a8;
-  font-family: "CassetteDeckDigital7", "Digital-7", "Courier New", monospace;
+  font-family: var(--cd-digit-font);
   font-size: 12px;
   line-height: 1.1;
   letter-spacing: 0.06em;
@@ -671,11 +686,11 @@
   display: inline-block;
   white-space: nowrap;
   color: #e6a96e;
-  font-family: "Courier New", monospace;
-  font-size: 11px;
-  font-weight: 700;
-  line-height: 1.2;
-  letter-spacing: 0.03em;
+  font-family: var(--cd-display-font);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: 0.04em;
   text-shadow: 0 0 5px rgba(230, 169, 110, 0.32);
 }
 
@@ -717,9 +732,11 @@
   border-radius: 6px;
   background: rgba(18, 16, 13, 0.96);
   color: #eadfc9;
-  font-family: "Courier New", monospace;
-  font-size: 12px;
-  line-height: 1.4;
+  font-family: var(--cd-display-font);
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: 1.48;
+  letter-spacing: 0.02em;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   overflow-y: auto;
