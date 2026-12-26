@@ -1607,11 +1607,46 @@ test("Hardening #1 & #5: edits during async Save stay preserved and closing libr
     assert.equal(settingsStore.library.cassettes[0].tracks.length, 3);
     assert.equal(settingsStore.library.cassettes[0].tracks[0].transcript, "Newer transcript typed mid-save");
 
-    // 2. Closing editor while a Save is pending MUST NOT resurrect/re-render the closed instance
-    CassetteSocket.writeLibrary = async (library) => {
+    // 2. Switching A -> B -> A during pending Save MUST NOT transfer rev 2 onto the re-opened rev 1 draft
+    let rev3Payload = null;
+    CassetteSocket.writeLibrary = async (library, { expectedRevision }) => {
+      assert.equal(expectedRevision, 3);
+      rev3Payload = structuredClone(library);
       await new Promise(resolve => { releaseWrite = resolve; });
       const saved = structuredClone(library);
       saved.revision = 4;
+      settingsStore.library = saved;
+      invalidateLibraryCache();
+      return structuredClone(saved);
+    };
+    appDom.titleInput.value = "Saved Title Rev 4";
+    await appDom.titleInput.dispatch("input", { bubbles: true });
+    const switchRaceSave = appDom.root.dispatch("click", { target: appDom.saveBtn });
+    await new Promise(resolve => setImmediate(resolve));
+
+    // Switch away to tape-secret, then back to tape-1 while Save is still pending (re-reads rev 3!)
+    confirmAnswer = true;
+    await appDom.root.dispatch("click", { target: appDom.selectSecondBtn });
+    const selectFirstBtn = appDom.root.append(createEl("BUTTON", { attrs: { "data-action": "select-cassette", "data-cassette-id": "tape-1" } }));
+    await appDom.root.dispatch("click", { target: selectFirstBtn });
+    const reopenedRow = [...appDom.rows.values()][0];
+    const reopenedTranscript = reopenedRow.row.querySelector("[data-track-field='transcript']");
+    reopenedTranscript.value = "Edited on stale reopened rev 3";
+    await reopenedTranscript.dispatch("input", { bubbles: true });
+
+    releaseWrite();
+    await switchRaceSave;
+    // Re-opened stale draft MUST surface conflict for rev 4 instead of getting base 4!
+    assert.equal(rev3Payload.cassettes[0].title, "Saved Title Rev 4");
+    assert.equal(app.lastContext.hasConflict, true);
+    assert.equal(app.lastContext.conflictRevision, 4);
+    await appDom.root.dispatch("click", { target: appDom.reloadBtn });
+
+    // 3. Closing editor while a Save is pending MUST NOT resurrect/re-render the closed instance
+    CassetteSocket.writeLibrary = async (library) => {
+      await new Promise(resolve => { releaseWrite = resolve; });
+      const saved = structuredClone(library);
+      saved.revision = 5;
       settingsStore.library = saved;
       invalidateLibraryCache();
       return structuredClone(saved);
@@ -1856,7 +1891,7 @@ test("Hardening #6 & #8: Secondary GM conflict preserves actualRevision before e
   }
 });
 
-test("Hardening #7: CassetteButtonSfxApp catches async errors, blocks overlapping writes, and rolls back on partial failure", async () => {
+test("Hardening #7: CassetteButtonSfxApp catches async errors, blocks overlapping writes, preserves form inputs, and avoids unsafe rollback", async () => {
   const sfxApp = new CassetteButtonSfxApp();
   const root = createEl("DIV");
   const form = root.append(createEl("FORM", { attrs: { "data-cd-button-sfx-form": "" } }));
@@ -1865,30 +1900,31 @@ test("Hardening #7: CassetteButtonSfxApp catches async errors, blocks overlappin
   enabledInput.checked = false;
   form.append(createEl("INPUT", { name: "volume", value: "70", attrs: { name: "volume" } }));
   const row = form.append(createEl("ARTICLE", { attrs: { "data-sfx-row": "", "data-sfx-action": "play" } }));
-  row.append(createEl("INPUT", { name: "sfx.play", value: "modules/cassette-deck/assets/sfx/play.ogg", attrs: { name: "sfx.play", "data-sfx-path": "" } }));
+  const pathInput = row.append(createEl("INPUT", { name: "sfx.play", value: "modules/cassette-deck/assets/sfx/play.ogg", attrs: { name: "sfx.play", "data-sfx-path": "" } }));
   const saveBtn = form.append(createEl("BUTTON", { attrs: { "data-action": "save-sfx" } }));
 
   const origSet = globalThis.game.settings.set;
   let releaseFirst;
   let writeAttempts = 0;
-  let failSecond = true;
+  let renderCalls = 0;
 
   sfxApp.element = root;
   sfxApp.rendered = true;
-  sfxApp.render = async () => sfxApp;
+  sfxApp.render = async () => { renderCalls += 1; return sfxApp; };
   await sfxApp._onRender({}, {});
 
   try {
-    // 1. Overlapping save clicks only run one write, and failure on second setting rolls back deckClickSfx
+    // 1. Overlapping save clicks only run one write; transportSfx writes first; failure on deckClickSfx
+    // reports partial save WITHOUT rolling back world setting or re-rendering/wiping form inputs!
     settingsStore.deckClickSfx = true;
     globalThis.game.settings.set = async (mod, key, val) => {
       writeAttempts += 1;
-      if (key === SETTINGS.deckClickSfx && writeAttempts === 1) {
+      if (key === SETTINGS.transportSfx && writeAttempts === 1) {
         await new Promise(resolve => { releaseFirst = resolve; });
-        settingsStore.deckClickSfx = val;
+        settingsStore.transportSfx = val;
         return val;
       }
-      if (key === SETTINGS.transportSfx && failSecond) {
+      if (key === SETTINGS.deckClickSfx) {
         throw new Error("DB write failed");
       }
       settingsStore[key] = val;
@@ -1901,14 +1937,16 @@ test("Hardening #7: CassetteButtonSfxApp catches async errors, blocks overlappin
     releaseFirst();
     await Promise.all([p1, p2]);
 
-    // Rolled back deckClickSfx to original true and notified error cleanly
-    assert.equal(settingsStore.deckClickSfx, true);
-    assert.ok(notifications.some(n => n.level === "error" && /возвращён в исходное состояние/i.test(n.msg)));
+    assert.equal(renderCalls, 0); // form inputs NOT wiped on error
+    assert.equal(pathInput.value, "modules/cassette-deck/assets/sfx/play.ogg");
+    assert.equal(writeAttempts, 2); // no compensating rollback write against world setting
+    assert.ok(notifications.some(n => n.level === "error" && /частичное сохранение/i.test(n.msg)));
 
-    // 2. First setting rejection is caught in #onActionClick without unhandled rejection
+    // 2. First setting rejection (transportSfx) is caught in #onActionClick without unhandled rejection
     notifications.length = 0;
     globalThis.game.settings.set = async () => { throw new Error("First write failed"); };
     await root.dispatch("click", { target: saveBtn });
+    assert.equal(renderCalls, 0);
     assert.ok(notifications.some(n => n.level === "error" && /First write failed/i.test(n.msg)));
   } finally {
     globalThis.game.settings.set = origSet;

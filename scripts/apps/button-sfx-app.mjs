@@ -100,30 +100,23 @@ export class CassetteButtonSfxApp extends HandlebarsApplicationMixin(Application
     if (this.#writeInFlight) return { ok: false, skipped: true };
     this.#writeInFlight = true;
     const prevEnabled = Boolean(getSetting(SETTINGS.deckClickSfx));
-    let firstWritten = false;
+    let pathsWritten = false;
     try {
-      await setSetting(SETTINGS.deckClickSfx, enabled);
-      firstWritten = true;
       await setSetting(SETTINGS.transportSfx, transportSfx);
+      pathsWritten = true;
+      if (enabled !== prevEnabled) {
+        await setSetting(SETTINGS.deckClickSfx, enabled);
+      }
       return { ok: true };
     } catch (error) {
-      if (firstWritten) {
-        let rolledBack = prevEnabled === enabled;
-        if (!rolledBack) {
-          try {
-            await setSetting(SETTINGS.deckClickSfx, prevEnabled);
-            rolledBack = true;
-          } catch (rollbackError) {
-            logger.error("Button SFX rollback of deckClickSfx failed.", rollbackError);
-          }
-        }
-        const detail = rolledBack
-          ? "не удалось сохранить пути звуков; переключатель звуков возвращён в исходное состояние."
-          : "частичное сохранение: переключатель звуков обновлён, но пути звуков не сохранились.";
+      if (pathsWritten) {
+        // Do NOT issue an unversioned compensating rollback write against world settings,
+        // which could overwrite another GM's concurrent save, and do NOT re-render the form
+        // so the GM's entered inputs remain intact for an immediate retry.
+        const detail = "частичное сохранение: пути звуков сохранены, но не удалось обновить переключатель звуков.";
         logger.error(`Button SFX partial persistence error: ${detail}`, error);
         ui.notifications?.error?.(`Cassette Deck: ${detail} (${error?.message ?? "ошибка"})`);
-        if (this.rendered) await this.render({ force: true });
-        return { ok: false, partial: !rolledBack, rolledBack, error };
+        return { ok: false, partial: true, error };
       }
       throw error;
     } finally {
