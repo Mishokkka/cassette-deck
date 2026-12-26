@@ -1,7 +1,7 @@
 import { getSharedAudioContext, resumeSharedAudioContextSync, closeSharedAudioContext } from "./shared-audio-context.mjs";
 import { logger } from "../../core/logger.mjs";
 import { clampNumber, resolveFoundryAudioPath } from "../../core/utils.mjs";
-import { createShuttleAudio, normalizeShuttleSourceVolume, playHtmlShuttleScan, releaseShuttleAudio } from "./shuttle-preview.mjs";
+import { createShuttleAudio, normalizeShuttleSourceVolume, playHtmlShuttleScan, releaseShuttleAudio, resolveShuttlePreviewVolume } from "./shuttle-preview.mjs";
 
 export class NativeAudioHandle {
   kind = "native";
@@ -9,6 +9,7 @@ export class NativeAudioHandle {
   #wetGain = null;
   #cancelFade = null;
   #cancelPendingSeek = null;
+  #cancelShuttleScan = null;
   #durationHandler;
   #attachmentAttempted = false;
   #effectsGeneration = 0;
@@ -124,8 +125,15 @@ export class NativeAudioHandle {
     return Number.isFinite(duration) && duration > 0 ? duration : null;
   }
 
+  #stopShuttleAudio() {
+    this.#cancelShuttleScan?.();
+    this.#cancelShuttleScan = null;
+    try { this.#shuttleAudio?.pause?.(); } catch (_error) {}
+  }
+
   async play({ offset = 0, volume = 0.8, playbackRate = 1, loop = false, fadeInMs = 0, nativeEffects = null, isCurrent = () => true } = {}) {
     if (!isCurrent() || this.#destroyed) return { ok: true, ignored: true };
+    this.#stopShuttleAudio();
     this.#cancelFade?.();
     this.#cancelPendingSeek?.();
     const playToken = ++this.#playToken;
@@ -161,10 +169,16 @@ export class NativeAudioHandle {
       const effectsGeneration = this.#effectsGeneration;
       const playback = this.audio.play();
       await playback;
-      if (!owns()) return { ok: true, ignored: true };
+      if (!owns()) {
+        if (playToken === this.#playToken && !this.#destroyed) this.audio.pause();
+        return { ok: true, ignored: true };
+      }
       if (this.#sourceNode && resume && this.#sourceNode.context.state !== "running") {
         await waitWithTimeout(resume, 150).catch(() => {});
-        if (!owns()) return { ok: true, ignored: true };
+        if (!owns()) {
+          if (playToken === this.#playToken && !this.#destroyed) this.audio.pause();
+          return { ok: true, ignored: true };
+        }
         if (this.#sourceNode.context.state !== "running") {
           this.audio.pause();
           throw Object.assign(new Error("AudioContext is suspended; user gesture required."), { name: "NotAllowedError" });
@@ -172,7 +186,9 @@ export class NativeAudioHandle {
       }
       if (effectsGeneration === this.#effectsGeneration && !this.#sourceNode && nativeEffects?.enabled && resume) {
         void resume.then(() => {
-          if (owns() && this.playing && effectsGeneration === this.#effectsGeneration) return this.refreshEffects({ nativeEffects, playbackRate });
+          if (owns() && this.playing && effectsGeneration === this.#effectsGeneration && getSharedAudioContext()?.state === "running") {
+            return this.refreshEffects({ nativeEffects, playbackRate });
+          }
         }).catch(error => logger.log("Deferred DSP unavailable.", error));
       }
       if (effectsGeneration === this.#effectsGeneration) this.#startDynamicEffects(nativeEffects);
@@ -193,6 +209,12 @@ export class NativeAudioHandle {
     this.#cancelFade?.();
     this.volume = clampNumber(volume, 0, 1, 0);
     if (!this.#outputMuted) this.#setOutputGain(this.volume);
+    if (this.#shuttleAudio) {
+      try {
+        this.#shuttleAudio.volume = resolveShuttlePreviewVolume(this.volume);
+        if (this.volume <= 0) this.#stopShuttleAudio();
+      } catch (_error) {}
+    }
   }
 
   #setOutputGain(value, { rampMs = 0 } = {}) {
@@ -220,6 +242,7 @@ export class NativeAudioHandle {
   }
 
   async #halt({ fadeOutMs = 0, isCurrent = () => true }, reset) {
+    this.#stopShuttleAudio();
     this.#cancelFade?.();
     this.#cancelPendingSeek?.();
     this.#outputMuted = true;
@@ -234,6 +257,7 @@ export class NativeAudioHandle {
   }
 
   async shuttlePreview({ fromOffset = this.currentTime, toOffset = this.currentTime, durationMs = 500, volume = this.volume, playbackRate = this.#basePlaybackRate, isCurrent = () => true } = {}) {
+    this.#stopShuttleAudio();
     this.#cancelFade?.();
     this.#cancelPendingSeek?.();
     const playToken = ++this.#playToken;
@@ -289,11 +313,13 @@ export class NativeAudioHandle {
       target,
       previewMs,
       volume,
-      isCurrent: () => isCurrent() && !this.#destroyed && playToken === this.#playToken
+      isCurrent: () => isCurrent() && !this.#destroyed && playToken === this.#playToken,
+      onCancelRegister: (abortFn) => { this.#cancelShuttleScan = abortFn; }
     });
   }
 
   async cue({ offset = 0, volume = this.volume, isCurrent = () => true } = {}) {
+    this.#stopShuttleAudio();
     this.#cancelFade?.();
     this.#cancelPendingSeek?.();
     this.#outputMuted = true;
@@ -333,7 +359,7 @@ export class NativeAudioHandle {
     if (!this.playing || this.#destroyed || playToken !== this.#playToken) return;
     if (!this.#sourceNode && nativeEffects?.enabled && resume) {
       void resume.then(() => {
-        if (this.playing && !this.#destroyed && playToken === this.#playToken && configuredGeneration === this.#effectsGeneration) {
+        if (this.playing && !this.#destroyed && playToken === this.#playToken && configuredGeneration === this.#effectsGeneration && getSharedAudioContext()?.state === "running") {
           return this.refreshEffects({ nativeEffects, playbackRate });
         }
       }).catch(error => logger.log("Deferred DSP unavailable.", error));
@@ -361,6 +387,7 @@ export class NativeAudioHandle {
   destroy() {
     this.#destroyed = true;
     this.#outputMuted = true;
+    this.#stopShuttleAudio();
     this.#cancelFade?.();
     this.#cancelPendingSeek?.();
     this.#playToken += 1;
@@ -846,12 +873,12 @@ function createSaturationCurve(amount = 0) {
   const cached = saturationCurveCache.get(cacheKey);
   if (cached) return cached;
 
-  const samples = 2048;
+  const samples = 2049;
   const curve = new Float32Array(samples);
   const k = 1 + drive * 38;
 
   for (let index = 0; index < samples; index += 1) {
-    const x = (index * 2) / samples - 1;
+    const x = (index * 2) / (samples - 1) - 1;
     curve[index] = ((1 + k) * x) / (1 + k * Math.abs(x));
   }
 

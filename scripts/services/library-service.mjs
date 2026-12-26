@@ -88,8 +88,9 @@ export function readVisibleLibrary(user = game.user) {
 }
 
 export function getCassetteSummaries({ visibleTo = game.user } = {}) {
+  if (!visibleTo) return [];
   const cassettes = getLibrarySnapshot().library.cassettes ?? [];
-  const visible = (!visibleTo || visibleTo.isGM)
+  const visible = visibleTo.isGM
     ? cassettes
     : cassettes.filter((cassette) => isCassetteVisibleToUser(cassette, visibleTo));
   return visible.map((cassette) => ({
@@ -100,13 +101,14 @@ export function getCassetteSummaries({ visibleTo = game.user } = {}) {
 }
 
 export function getVisibleTrackSummaries({ visibleTo = game.user, limit = Infinity } = {}) {
+  if (!visibleTo) return [];
   const max = Number.isFinite(Number(limit)) ? Math.max(0, Math.floor(Number(limit))) : Infinity;
   if (max === 0) return [];
 
   const result = [];
   const seenPaths = new Set();
   for (const cassette of getLibrarySnapshot().library.cassettes ?? []) {
-    if (visibleTo && !visibleTo.isGM && !isCassetteVisibleToUser(cassette, visibleTo)) continue;
+    if (!visibleTo.isGM && !isCassetteVisibleToUser(cassette, visibleTo)) continue;
     for (const track of cassette.tracks ?? []) {
       const path = String(track?.path || "").trim();
       if (!path || seenPaths.has(path)) continue;
@@ -119,8 +121,9 @@ export function getVisibleTrackSummaries({ visibleTo = game.user, limit = Infini
 }
 
 export function getCassettes({ visibleTo = game.user } = {}) {
+  if (!visibleTo) return [];
   const cassettes = getLibrarySnapshot().library.cassettes ?? [];
-  const visible = (!visibleTo || visibleTo.isGM)
+  const visible = visibleTo.isGM
     ? cassettes
     : cassettes.filter((cassette) => isCassetteVisibleToUser(cassette, visibleTo));
   return cloneValue(visible);

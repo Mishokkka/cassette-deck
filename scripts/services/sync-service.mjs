@@ -113,6 +113,10 @@ export class SyncService {
       }
       return;
     }
+    if (deckState?.authorityUserId && deckState.authorityUserId !== AuthorityService.authorityUserId) {
+      void this.refreshAuthority({ reason: "authority-reclaim" });
+      return;
+    }
     this.#scheduleNaturalEndWithCache(deckState);
   }
 

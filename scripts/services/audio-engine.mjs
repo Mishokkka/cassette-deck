@@ -1,4 +1,4 @@
-import { resumeSharedAudioContextSync } from "./audio/shared-audio-context.mjs";
+import { getSharedAudioContext, resumeSharedAudioContextSync } from "./audio/shared-audio-context.mjs";
 import { AuthorityService } from "../core/authority.mjs";
 import { buildCommandFromDeckState } from "./deck-service.mjs";
 import { getDeckState } from "../core/settings.mjs";
@@ -55,6 +55,42 @@ class CassetteAudioEngine {
   #recovering = false;
   #recoverySeq = 0;
   #lastAutoplayNotice = -Infinity;
+  #dspUnlockPending = false;
+  #deferredDspParams = null;
+
+  #scheduleDeferredDspUnlock(params) {
+    if (!params?.nativeEffects?.enabled) {
+      this.#clearDeferredDspUnlock();
+      return;
+    }
+    this.#deferredDspParams = params;
+    if (this.#dspUnlockPending) return;
+    this.#dspUnlockPending = true;
+    for (const type of activationEvents) window.addEventListener(type, this.#unlockDeferredDsp, { capture: true });
+  }
+
+  #clearDeferredDspUnlock() {
+    this.#deferredDspParams = null;
+    if (!this.#dspUnlockPending) return;
+    this.#dspUnlockPending = false;
+    for (const type of activationEvents) window.removeEventListener(type, this.#unlockDeferredDsp, { capture: true });
+  }
+
+  #unlockDeferredDsp = (event) => {
+    if (!this.#dspUnlockPending || event?.isTrusted === false || ["Shift", "Control", "Alt", "Meta", "CapsLock"].includes(event?.key)) return;
+    const params = this.#deferredDspParams;
+    const handle = this.#handle;
+    if (!params || !handle?.playing) return this.#clearDeferredDspUnlock();
+    const resume = resumeSharedAudioContextSync();
+    this.#clearDeferredDspUnlock();
+    void Promise.resolve(resume)
+      .then(() => {
+        if (this.#handle === handle && handle.playing) {
+          return handle.refreshEffects(params);
+        }
+      })
+      .catch((error) => logger.log("Deferred DSP gesture unlock failed.", error));
+  };
 
   #blockAutoplay() {
     if (this.#autoplayBlocked) return;
@@ -69,6 +105,7 @@ class CassetteAudioEngine {
   #clearRecovery() {
     this.#recovering = false;
     this.#recoverySeq += 1;
+    this.#clearDeferredDspUnlock();
     if (!this.#autoplayBlocked) return;
     this.#autoplayBlocked = false;
     for (const type of activationEvents) window.removeEventListener(type, this.#recover, { capture: true });
@@ -472,6 +509,10 @@ class CassetteAudioEngine {
     if (!isCurrent() || result?.ignored) return { ok: true, ignored: true };
     this.#appliedEffectsSignature = effectsSignature(command);
     this.#clearRecovery();
+    const sharedCtx = getSharedAudioContext();
+    if (command.nativeEffects?.enabled && activeHandle.effectsState?.enabled === false && sharedCtx && sharedCtx.state !== "running") {
+      this.#scheduleDeferredDspUnlock({ playbackRate, nativeEffects: command.nativeEffects });
+    }
     this.#lastError = null;
 
     return { ok: true };
@@ -479,7 +520,8 @@ class CassetteAudioEngine {
 
   async #performShuttle({ command = {}, epoch = 0, isCurrent = () => true, mode = "play" } = {}) {
     const now = getSharedNow();
-    const delayMs = Math.max(0, playbackAnchor(command, now) - now);
+    const anchorAt = playbackAnchor(command, now);
+    const delayMs = Math.max(0, anchorAt - now);
     const targetOffset = Math.max(0, Number(command.offset ?? 0) || 0);
     const previewToOffset = Number.isFinite(Number(command.shuttleToOffset))
       ? Math.max(0, Number(command.shuttleToOffset))
@@ -505,20 +547,20 @@ class CassetteAudioEngine {
       }
     }
 
-    if (!previewed) {
-      if (this.#handle) {
-        try {
-          if (this.#handle.playing) await this.pause({ fadeOutMs: 0 }, { epoch, isCurrent });
-        } catch (_error) {
-          // If pause fails, the delayed seek will still restart from target offset.
-        }
+    if (!isCurrent()) return { ok: true, ignored: true };
+    if (!previewed && this.#handle) {
+      try {
+        if (this.#handle.playing) await this.pause({ fadeOutMs: 0 }, { epoch, isCurrent });
+      } catch (_error) {
+        // If pause fails, the delayed seek will still restart from target offset.
       }
-
       if (!isCurrent()) return { ok: true, ignored: true };
-      if (delayMs > 0) {
-        await new Promise((resolve) => window.setTimeout(resolve, delayMs));
-        if (!isCurrent()) return { ok: true, ignored: true };
-      }
+    }
+
+    const remainingDelayMs = Math.max(0, anchorAt - getSharedNow());
+    if (remainingDelayMs > 0) {
+      await new Promise((resolve) => window.setTimeout(resolve, remainingDelayMs));
+      if (!isCurrent()) return { ok: true, ignored: true };
     }
 
     if (mode === "cue") return this.cue(command, { epoch, isCurrent });
@@ -586,6 +628,12 @@ class CassetteAudioEngine {
       });
       if (!isCurrent()) return { ok: true, ignored: true };
       this.#appliedEffectsSignature = targetEffectsSig;
+      const sharedCtx = getSharedAudioContext();
+      if (command.nativeEffects?.enabled && this.#handle.effectsState?.enabled === false && sharedCtx && sharedCtx.state !== "running") {
+        this.#scheduleDeferredDspUnlock({ playbackRate, nativeEffects: command.nativeEffects });
+      } else {
+        this.#clearDeferredDspUnlock();
+      }
     }
     const targetVolume = this.#desiredVolume ?? this.#normalizeOutputVolume(command.volume ?? 0.8, command.volumeMultiplier ?? this.#worldVolumeMultiplier ?? 1);
     if (effectsChanged || this.#handle.volume === null || Math.abs(Number(this.#handle.volume) - targetVolume) > 0.001) {

@@ -117,13 +117,14 @@ export function buildOverlayTools({ isGM = false, calibrationMode = false, debug
   if (!isGM) return [];
   const buttons = OVERLAY_TOOL_DEFS.map((entry) => ({
     ...entry,
+    toggle: entry.action === "toggle-debug-overlay" || entry.action === "toggle-calibration-mode",
     active: entry.action === "toggle-debug-overlay" ? debugOverlay : (entry.action === "toggle-calibration-mode" ? calibrationMode : false)
   }));
 
   if (calibrationMode) {
     buttons.push(
-      { action: "reset-layout-override", icon: "fa-solid fa-rotate-left", title: "Сбросить ручную настройку зон", active: false },
-      { action: "export-layout-override", icon: "fa-solid fa-code", title: "Вывести layout override в консоль", active: false }
+      { action: "reset-layout-override", icon: "fa-solid fa-rotate-left", title: "Сбросить ручную настройку зон", toggle: false, active: false },
+      { action: "export-layout-override", icon: "fa-solid fa-code", title: "Вывести layout override в консоль", toggle: false, active: false }
     );
   }
 
@@ -154,14 +155,43 @@ export function formatTrackCounter(cassette = null, track = null) {
   return `${String(index + 1).padStart(2, "0")}/${total}`;
 }
 
-export function resolveOpenButtonState({ lidOpen = false, canBrowseUnlocked = false, canCloseLid = canBrowseUnlocked } = {}) {
-  if (lidOpen) {
-    return { action: "close-lid", title: "Закрыть крышку плеера", allowed: Boolean(canCloseLid) };
+export function resolveOpenButtonState({
+  lidOpen = false,
+  canBrowseUnlocked = false,
+  canSelectCassette = canBrowseUnlocked,
+  canCloseLid = canSelectCassette,
+  localDrawerOpen = false
+} = {}) {
+  if (canBrowseUnlocked && !canSelectCassette) {
+    return {
+      action: "toggle-widget-library",
+      title: localDrawerOpen ? "Скрыть список доступных кассет" : "Показать доступные кассеты (локально)",
+      allowed: true,
+      pressed: Boolean(localDrawerOpen)
+    };
   }
-  return { action: "open-lid", title: "Открыть крышку и показать библиотеку кассет", allowed: Boolean(canBrowseUnlocked) };
+  if (lidOpen) {
+    return { action: "close-lid", title: "Закрыть крышку плеера", allowed: Boolean(canCloseLid), pressed: true };
+  }
+  return {
+    action: "open-lid",
+    title: "Открыть крышку и показать библиотеку кассет",
+    allowed: Boolean(canBrowseUnlocked && canSelectCassette),
+    pressed: false
+  };
 }
 
-export function buildTransportButtons({ controls, deckState, canBrowseUnlocked, canCloseLid = canBrowseUnlocked, areas, canvas, isMomentaryPressed }) {
+export function buildTransportButtons({
+  controls,
+  deckState,
+  canBrowseUnlocked,
+  canSelectCassette = canBrowseUnlocked,
+  canCloseLid = canSelectCassette,
+  localDrawerOpen = false,
+  areas,
+  canvas,
+  isMomentaryPressed
+}) {
   const pressed = (id) => Boolean(isMomentaryPressed?.(id));
   const noAccessTitle = "Нет доступа к этой кнопке";
   const entries = [
@@ -173,8 +203,14 @@ export function buildTransportButtons({ controls, deckState, canBrowseUnlocked, 
     { id: "stop", label: "STOP", title: "Стоп", action: "transport-stop", allowed: controls.stop, pressed: deckState.status === "stopped" || pressed("stop"), area: areas.buttonStop },
     { id: "pause", label: "PAUSE", title: "Пауза", action: "transport-pause", allowed: controls.pause, pressed: deckState.status === "paused" || pressed("pause"), area: areas.buttonPause },
     (() => {
-      const openState = resolveOpenButtonState({ lidOpen: Boolean(deckState?.lidOpen), canBrowseUnlocked, canCloseLid });
-      return { id: "open", label: "OPEN", title: openState.title, action: openState.action, allowed: openState.allowed, pressed: Boolean(deckState.lidOpen || pressed("open")), area: areas.buttonOpen };
+      const openState = resolveOpenButtonState({
+        lidOpen: Boolean(deckState?.lidOpen),
+        canBrowseUnlocked,
+        canSelectCassette,
+        canCloseLid,
+        localDrawerOpen
+      });
+      return { id: "open", label: "OPEN", title: openState.title, action: openState.action, allowed: openState.allowed, pressed: Boolean(openState.pressed || pressed("open")), area: areas.buttonOpen };
     })()
   ];
 
@@ -228,8 +264,8 @@ export async function buildWidgetContext({
   const selectedCassette = deckState.cassetteId ? getCassetteById(deckState.cassetteId) : null;
   const selectedTrack = selectedCassette?.tracks?.find((track) => track.id === deckState.trackId) ?? null;
   const canBrowseUnlocked = game.user.isGM || canUseControl("browseUnlocked");
-  const canCloseLid = game.user.isGM || canOpenWidget(game.user);
   const canSelectCassette = game.user.isGM || canUseControl("selectCassette");
+  const canCloseLid = canSelectCassette;
   const canViewCassette = Boolean(selectedCassette && (game.user.isGM || isCassetteVisibleToUser(selectedCassette, game.user)));
   const transcriptText = canViewCassette ? String(selectedTrack?.transcript ?? "").trim() : "";
   const hasTranscript = Boolean(transcriptText);
@@ -285,7 +321,17 @@ export async function buildWidgetContext({
       screenStyle: areaStyle(areas.screen, canvas),
       cassetteBayStyle: areaStyle(areas.cassetteBay, canvas),
       volumeTrackStyle: areaStyle(areas.volumeTrack, canvas),
-      transportButtons: buildTransportButtons({ controls, deckState, canBrowseUnlocked, canCloseLid, areas, canvas, isMomentaryPressed }),
+      transportButtons: buildTransportButtons({
+        controls,
+        deckState,
+        canBrowseUnlocked,
+        canSelectCassette,
+        canCloseLid,
+        localDrawerOpen: libraryOpen,
+        areas,
+        canvas,
+        isMomentaryPressed
+      }),
       calibrationZones: buildCalibrationZones(areas, canvas),
       overlayTools: buildOverlayTools({ isGM: game.user.isGM, calibrationMode, debugOverlay }),
       status: deckState.status,

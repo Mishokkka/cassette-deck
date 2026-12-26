@@ -115,7 +115,7 @@
   gap: 5px;
 }
 
-.cd-permissions__legend-badge {
+.cd-permissions__legend-swatch {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -126,13 +126,13 @@
   font-weight: 700;
 }
 
-.cd-permissions__legend-badge--override {
+.cd-permissions__legend-swatch--overridden {
   border: 1px solid rgba(217, 164, 65, 0.72);
   background: rgba(217, 164, 65, 0.2);
   color: #ffe8b8;
 }
 
-.cd-permissions__legend-badge--inherited {
+.cd-permissions__legend-swatch--inherited {
   border: 1px dashed rgba(170, 159, 139, 0.45);
   color: var(--cd-muted);
 }

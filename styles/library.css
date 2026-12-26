@@ -10,6 +10,7 @@
   background: transparent;
   overflow: hidden;
   color: var(--cd-text);
+  container-type: inline-size;
 }
 
 .cd-library {
@@ -22,7 +23,6 @@
   color: var(--cd-text);
   font-family: var(--cd-font);
   line-height: 1.25;
-  container-type: inline-size;
 }
 
 .cd-library h2,
@@ -172,10 +172,10 @@
 
 .cd-editor-head {
   position: sticky;
-  top: -14px;
+  top: 0;
   z-index: 2;
-  margin: -14px -14px 14px;
-  padding: 14px;
+  margin: 0 0 14px;
+  padding: 4px 0 12px;
   border-bottom: 1px solid rgba(220, 190, 120, 0.16);
   background: linear-gradient(180deg, rgba(31, 29, 25, 0.98), rgba(31, 29, 25, 0.94));
 }
@@ -395,6 +395,14 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.cd-field > label {
+  color: var(--cd-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
 }
 
 .cd-field > small {

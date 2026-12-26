@@ -217,7 +217,10 @@
 
 .cd-diag-copy-btn {
   flex: 0 0 auto;
+  min-width: 22px !important;
   min-height: 20px !important;
+  height: 20px;
+  margin: 0;
   padding: 0 5px !important;
   font-size: 10px !important;
 }

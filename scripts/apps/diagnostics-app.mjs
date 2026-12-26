@@ -16,6 +16,7 @@ let diagnosticsAppInstance = null;
 export class DiagnosticsApp extends HandlebarsApplicationMixin(ApplicationV2) {
   #renderTimer = null;
   #savedScrollTop = null;
+  #disposed = false;
 
   static DEFAULT_OPTIONS = {
     id: "cassette-deck-diagnostics",
@@ -40,11 +41,15 @@ export class DiagnosticsApp extends HandlebarsApplicationMixin(ApplicationV2) {
   };
 
 
+  #isAlive() {
+    return !this.#disposed && Boolean(this.rendered);
+  }
+
   requestRender({ delay = 500 } = {}) {
-    if (!this.rendered || this.#renderTimer !== null) return;
+    if (!this.#isAlive() || this.#renderTimer !== null) return;
     this.#renderTimer = window.setTimeout(() => {
       this.#renderTimer = null;
-      if (this.rendered) void this.render({ force: true });
+      if (this.#isAlive()) void this.render({ force: true });
     }, Math.max(0, Number(delay) || 0));
   }
 
@@ -127,6 +132,7 @@ export class DiagnosticsApp extends HandlebarsApplicationMixin(ApplicationV2) {
 
   async _onRender(context, options) {
     await super._onRender(context, options);
+    this.#disposed = false;
     this.element.removeEventListener("click", this.#onActionClick);
     this.element.addEventListener("click", this.#onActionClick);
     if (this.#savedScrollTop !== null) {
@@ -156,11 +162,13 @@ export class DiagnosticsApp extends HandlebarsApplicationMixin(ApplicationV2) {
         case "reset-local-audio":
           await resetLocalAudio();
           ui.notifications.info("Cassette Deck: локальный аудиодвижок сброшен.");
-          return await this.render({ force: true });
+          if (this.#isAlive()) return await this.render({ force: true });
+          return;
         case "clear-preload":
           PreloadService.clear();
           ui.notifications.info("Cassette Deck: preload cache очищен.");
-          return await this.render({ force: true });
+          if (this.#isAlive()) return await this.render({ force: true });
+          return;
         case "reset-deck":
           return await this.#confirmAndResetDeck();
         case "repair-library":
@@ -193,11 +201,11 @@ export class DiagnosticsApp extends HandlebarsApplicationMixin(ApplicationV2) {
       yesLabel: "Сбросить",
       icon: "fa-solid fa-power-off"
     });
-    if (!confirmed) return;
+    if (!confirmed || !this.#isAlive()) return;
 
     await resetDeckState();
     ui.notifications.info("Cassette Deck: состояние проигрывателя сброшено.");
-    await this.render({ force: true });
+    if (this.#isAlive()) await this.render({ force: true });
   }
 
   async #confirmAndRepairLibrary() {
@@ -207,11 +215,11 @@ export class DiagnosticsApp extends HandlebarsApplicationMixin(ApplicationV2) {
       yesLabel: "Восстановить",
       icon: "fa-solid fa-screwdriver-wrench"
     });
-    if (!confirmed) return;
+    if (!confirmed || !this.#isAlive()) return;
 
     const result = await repairLibrary({ clearUnsafePaths: true, dedupeIds: true, normalizeSort: true });
     ui.notifications.info(`Cassette Deck: библиотека проверена, исправлений: ${result.fixCount ?? 0}.`);
-    await this.render({ force: true });
+    if (this.#isAlive()) await this.render({ force: true });
   }
 
   async #confirm({ title, content, yesLabel, icon }) {
@@ -228,6 +236,7 @@ export class DiagnosticsApp extends HandlebarsApplicationMixin(ApplicationV2) {
   }
 
   async _preClose(options) {
+    this.#disposed = true;
     if (this.#renderTimer !== null) window.clearTimeout(this.#renderTimer);
     this.#renderTimer = null;
     this.element?.removeEventListener?.("click", this.#onActionClick);

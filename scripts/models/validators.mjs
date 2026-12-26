@@ -2,6 +2,7 @@ const SAFE_AUDIO_EXTENSIONS = new Set(["ogg", "oga", "mp3", "wav", "flac", "webm
 
 function inspectLocalPath(path) {
   if (typeof path !== "string") return null;
+  if (/[\x00-\x1f\x7f]/.test(path)) return null;
   const raw = path.split(/[?#]/, 1)[0].trim();
   if (!raw) return null;
   let decoded;
@@ -19,12 +20,26 @@ function inspectLocalPath(path) {
   return { canonical, audio: SAFE_AUDIO_EXTENSIONS.has(/\.([^./]+)$/.exec(decoded)?.[1].toLowerCase()) };
 }
 
+function isSafeRemoteAudioUrl(path) {
+  if (typeof path !== "string" || /[\x00-\x1f\x7f]/.test(path)) return false;
+  try {
+    const url = new URL(path.trim());
+    if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+    const ext = /\.([^./]+)$/.exec(decodeURIComponent(url.pathname))?.[1]?.toLowerCase();
+    return SAFE_AUDIO_EXTENSIONS.has(ext);
+  } catch {
+    return false;
+  }
+}
+
 export function canonicalizeLocalPath(path) {
   return inspectLocalPath(path)?.canonical ?? null;
 }
 
 export function isSafeAudioPath(path, { allowRemote = false } = {}) {
-  if (typeof path === "string" && /^https?:\/\//i.test(path.trim())) return Boolean(allowRemote);
+  if (typeof path === "string" && /^https?:\/\//i.test(path.trim())) {
+    return Boolean(allowRemote) && isSafeRemoteAudioUrl(path);
+  }
   return inspectLocalPath(path)?.audio ?? false;
 }
 

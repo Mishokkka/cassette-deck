@@ -32,14 +32,14 @@
 
       <div class="cd-player-shell__toolbar cd-player-shell__toolbar--left" data-no-drag>
         {{#each overlayTools}}
-          <button type="button" class="cd-overlay-button {{#if active}}is-active{{/if}}" data-action="{{action}}" title="{{title}}">
+          <button type="button" class="cd-overlay-button {{#if active}}is-active{{/if}}" data-action="{{action}}" title="{{title}}" aria-label="{{title}}" {{#if toggle}}aria-pressed="{{#if active}}true{{else}}false{{/if}}"{{/if}}>
             <i class="{{icon}}"></i>
           </button>
         {{/each}}
       </div>
 
       <div class="cd-player-shell__toolbar cd-player-shell__toolbar--right" data-no-drag>
-        <button type="button" class="cd-overlay-button cd-overlay-button--close" data-action="close-widget" title="Закрыть">
+        <button type="button" class="cd-overlay-button cd-overlay-button--close" data-action="close-widget" title="Закрыть" aria-label="Закрыть виджет">
           <i class="fa-solid fa-xmark"></i>
         </button>
       </div>
@@ -49,21 +49,23 @@
           <div class="cd-library-drawer__header">
             <div class="cd-library-drawer__actions">
               {{#if isGM}}
-                <button type="button" class="cd-mini-button" data-action="open-library" title="Редактор библиотеки">
+                <button type="button" class="cd-mini-button" data-action="open-library" title="Редактор библиотеки" aria-label="Открыть редактор библиотеки">
                   <i class="fa-solid fa-folder-open"></i>
                 </button>
               {{/if}}
               {{#if controls.eject}}
-                <button type="button" class="cd-mini-button" data-action="transport-eject" title="Извлечь текущую кассету" {{#unless canEjectCassette}}hidden{{/unless}}>
+                <button type="button" class="cd-mini-button" data-action="transport-eject" title="Извлечь текущую кассету" aria-label="Извлечь текущую кассету" {{#unless canEjectCassette}}hidden{{/unless}}>
                   <i class="fa-solid fa-eject"></i>
                 </button>
               {{/if}}
+              {{#if canSelectCassette}}
                 <button type="button" class="cd-mini-button cd-lid-close-button" data-action="close-lid" title="Закрыть физическую крышку плеера" {{#unless lidOpen}}hidden{{/unless}}>
                   <i class="fa-solid fa-door-closed"></i> Закрыть крышку
                 </button>
                 <button type="button" class="cd-mini-button cd-lid-close-button" data-action="open-lid" title="Открыть физическую крышку плеера" {{#if lidOpen}}hidden{{/if}}>
                   <i class="fa-solid fa-door-open"></i> Открыть крышку
                 </button>
+              {{/if}}
             </div>
           </div>
 
@@ -157,7 +159,7 @@
         {{/if}}
       {{/if}}
 
-      <button type="button" class="cd-widget-resize-handle" data-cd-resize-handle data-no-drag title="Изменить размер">
+      <button type="button" class="cd-widget-resize-handle" data-cd-resize-handle data-no-drag title="Изменить размер" aria-label="Изменить размер виджета">
         <i class="fa-solid fa-up-right-and-down-left-from-center"></i>
       </button>
     </section>

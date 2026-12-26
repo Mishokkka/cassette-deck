@@ -69,7 +69,7 @@
           <div class="cd-diag-copy-row">
             <code title="{{lastCommandId}}">{{lastCommandId}}</code>
             {{#if hasLastCommandId}}
-              <button type="button" class="cd-diag-copy-btn" data-action="copy-text" data-copy-value="{{lastCommandId}}" data-copy-label="commandId" title="Скопировать commandId" aria-label="Скопировать commandId">
+              <button type="button" class="cd-mini-button cd-diag-copy-btn" data-action="copy-text" data-copy-value="{{lastCommandId}}" data-copy-label="commandId" title="Скопировать commandId" aria-label="Скопировать commandId">
                 <i class="fa-solid fa-copy"></i>
               </button>
             {{/if}}
@@ -80,7 +80,7 @@
           <div class="cd-diag-copy-row">
             <code title="{{trackPath}}">{{#if hasTrackPath}}{{trackPath}}{{else}}—{{/if}}</code>
             {{#if hasTrackPath}}
-              <button type="button" class="cd-diag-copy-btn" data-action="copy-text" data-copy-value="{{trackPath}}" data-copy-label="путь" title="Скопировать путь" aria-label="Скопировать путь">
+              <button type="button" class="cd-mini-button cd-diag-copy-btn" data-action="copy-text" data-copy-value="{{trackPath}}" data-copy-label="путь" title="Скопировать путь" aria-label="Скопировать путь">
                 <i class="fa-solid fa-copy"></i>
               </button>
             {{/if}}

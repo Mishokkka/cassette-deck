@@ -64,6 +64,7 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
   #draftSessionId = 0;
   #disposed = false;
   #closingApproved = false;
+  #confirmingClose = false;
   #importInput = null;
   #searchQuery = "";
   #pendingUiState = null;
@@ -79,6 +80,10 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
 
   refreshPreviewVolume() {
     return this.#previewController.refreshPersonalVolume();
+  }
+
+  stopPreview() {
+    this.#previewController.stop();
   }
 
   getPreviewState() {
@@ -401,6 +406,7 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
     if (!(event?.ctrlKey || event?.metaKey)) return;
     if (String(event?.key || "").toLowerCase() !== "s") return;
     event.preventDefault();
+    if (!this.#selectedCassetteId || !this.element?.querySelector?.("[data-cd-library-form]")) return;
     void this.#saveCassette().catch((error) => {
       logger.error("Library shortcut save failed.", error);
       ui.notifications?.error?.(`Cassette Deck: ${error?.message ?? "ошибка библиотеки"}`);
@@ -602,6 +608,8 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
     if (!await this.#confirmDiscard("созданием новой кассеты")) return;
     if (!this.#isAlive() || !this.#canStartWrite()) return;
     this.#previewController.stop();
+    const submitGeneration = this.#editGeneration;
+    const submitSessionId = this.#draftSessionId;
     let cassette;
     try {
       cassette = await this.#runLibraryWrite(() => createCassette({ expectedRevision: this.#draftBaseRevision }));
@@ -613,7 +621,7 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
       throw error;
     }
     ui.notifications.info("Cassette Deck: кассета создана.");
-    await this.#finishLibraryWrite({ selectedCassetteId: cassette.id });
+    await this.#finishLibraryWrite({ selectedCassetteId: cassette.id, submitGeneration, submitSessionId });
   }
 
   async #selectCassette(cassetteId) {
@@ -628,6 +636,7 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
 
   async #saveCassette() {
     if (!game.user.isGM) return ui.notifications.warn("Cassette Deck: библиотеку может менять только GM.");
+    if (!this.#selectedCassetteId || !this.element?.querySelector?.("[data-cd-library-form]")) return;
     if (!this.#canStartWrite()) return;
     const cassette = this.#collectCassetteFromForm();
     this.#draft = cassette;
@@ -671,6 +680,8 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
 
     if (!confirmed || !this.#isAlive() || !this.#canStartWrite()) return;
 
+    const submitGeneration = this.#editGeneration;
+    const submitSessionId = this.#draftSessionId;
     let deleted;
     try {
       deleted = await this.#runLibraryWrite(() => deleteCassette(latestCassette.id, { expectedRevision }));
@@ -690,7 +701,7 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
     }
     this.#previewController.stop();
     ui.notifications.info("Cassette Deck: кассета удалена.");
-    await this.#finishLibraryWrite({ selectedCassetteId: null });
+    await this.#finishLibraryWrite({ selectedCassetteId: null, submitGeneration, submitSessionId });
   }
 
   async #duplicateCassette() {
@@ -725,6 +736,8 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
     if (!this.#isAlive() || !this.#canStartWrite()) return;
 
     this.#previewController.stop();
+    const submitGeneration = this.#editGeneration;
+    const submitSessionId = this.#draftSessionId;
     let moved;
     try {
       moved = await this.#runLibraryWrite(() => moveCassette(this.#selectedCassetteId, direction, { expectedRevision: this.#draftBaseRevision }));
@@ -735,7 +748,7 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
       }
       throw error;
     }
-    await this.#finishLibraryWrite({ selectedCassetteId: moved?.id ?? this.#selectedCassetteId });
+    await this.#finishLibraryWrite({ selectedCassetteId: moved?.id ?? this.#selectedCassetteId, submitGeneration, submitSessionId });
   }
 
   async #normalizeSort() {
@@ -744,6 +757,8 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
     if (!await this.#confirmDiscard("нормализацией сортировки")) return;
     if (!this.#isAlive() || !this.#canStartWrite()) return;
     this.#previewController.stop();
+    const submitGeneration = this.#editGeneration;
+    const submitSessionId = this.#draftSessionId;
     try {
       await this.#runLibraryWrite(() => normalizeLibrarySort({ expectedRevision: this.#draftBaseRevision }));
     } catch (error) {
@@ -754,7 +769,7 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
       throw error;
     }
     ui.notifications.info("Cassette Deck: порядок кассет нормализован.");
-    await this.#finishLibraryWrite();
+    await this.#finishLibraryWrite({ submitGeneration, submitSessionId });
   }
 
   #exportLibrary() {
@@ -806,6 +821,8 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
         return;
       }
 
+      const submitGeneration = this.#editGeneration;
+      const submitSessionId = this.#draftSessionId;
       let result;
       try {
         result = await this.#runLibraryWrite(() => importLibrary(data, { expectedRevision: preview.current.revision }));
@@ -833,7 +850,12 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
         ui.notifications.warn("Cassette Deck: библиотека импортирована, но не удалось скачать резервную копию.");
       }
       try {
-        await this.#finishLibraryWrite({ selectedCassetteId: result.library.cassettes[0]?.id ?? null, writtenRevision: result.library.revision });
+        await this.#finishLibraryWrite({
+          selectedCassetteId: result.library.cassettes[0]?.id ?? null,
+          writtenRevision: result.library.revision,
+          submitGeneration,
+          submitSessionId
+        });
       } catch (renderError) {
         logger.warn("Library UI refresh failed after successful import.", renderError);
       }
@@ -1046,7 +1068,14 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
   }
 
   async close(options = {}) {
-    if (!this.#closingApproved && !await this.#confirmDiscard("закрытием редактора")) return this;
+    if (!options?.forceClose && !this.#closingApproved) {
+      if (this.#confirmingClose) return this;
+      this.#confirmingClose = true;
+      let confirmed;
+      try { confirmed = await this.#confirmDiscard("закрытием редактора"); }
+      finally { this.#confirmingClose = false; }
+      if (!confirmed) return this;
+    }
     this.#closingApproved = true;
     try { return await super.close(options); }
     finally { this.#closingApproved = false; }
@@ -1125,7 +1154,7 @@ export class CassetteLibraryApp extends HandlebarsApplicationMixin(ApplicationV2
       type: "audio",
       current: input.value || "",
       callback: (path) => {
-        if (!this.rendered || this.#selectedCassetteId !== expectedCassetteId || !expectedTrackId) return;
+        if (!this.#isAlive() || this.#selectedCassetteId !== expectedCassetteId || !expectedTrackId) return;
         const liveRow = Array.from(this.element?.querySelectorAll?.("[data-track-row]") ?? []).find((node) => node.dataset?.trackId === expectedTrackId);
         const liveInput = liveRow?.querySelector?.("[data-track-field='path']");
         if (!liveInput) return;

@@ -44,6 +44,7 @@ export class CassettePermissionsApp extends HandlebarsApplicationMixin(Applicati
   #externalChangePending = false;
   #missedExternalChange = false;
   #closingApproved = false;
+  #confirmingClose = false;
   #writeInFlight = false;
   #disposed = false;
 
@@ -409,7 +410,14 @@ export class CassettePermissionsApp extends HandlebarsApplicationMixin(Applicati
   }
 
   async close(options = {}) {
-    if (!this.#closingApproved && !await this.#confirmDiscard()) return this;
+    if (!options?.forceClose && !this.#closingApproved) {
+      if (this.#confirmingClose) return this;
+      this.#confirmingClose = true;
+      let confirmed;
+      try { confirmed = await this.#confirmDiscard(); }
+      finally { this.#confirmingClose = false; }
+      if (!confirmed) return this;
+    }
     this.#closingApproved = true;
     try { return await super.close(options); }
     finally { this.#closingApproved = false; }

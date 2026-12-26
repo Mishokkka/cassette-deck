@@ -43,7 +43,8 @@ export async function playHtmlShuttleScan({
   target = 0,
   previewMs = 500,
   volume = 0.8,
-  isCurrent = () => true
+  isCurrent = () => true,
+  onCancelRegister = null
 } = {}) {
   const segmentStart = Math.min(start, target);
   const segmentEnd = Math.max(start, target);
@@ -56,6 +57,33 @@ export async function playHtmlShuttleScan({
   const forward = target >= start;
   const previewVolume = resolveShuttlePreviewVolume(volume);
   let playedAny = false;
+  let cancelled = false;
+  let cancelWake = null;
+
+  const abort = () => {
+    if (cancelled) return;
+    cancelled = true;
+    const wake = cancelWake;
+    cancelWake = null;
+    wake?.();
+    try { audio.pause(); } catch (_error) {}
+  };
+  onCancelRegister?.(abort);
+
+  const stillCurrent = () => !cancelled && isCurrent();
+  const waitAbortable = (ms) => new Promise((resolve) => {
+    if (!stillCurrent()) return resolve();
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (cancelWake === finish) cancelWake = null;
+      clearTimeout(timer);
+      resolve();
+    };
+    cancelWake = finish;
+    const timer = setTimeout(finish, Math.max(0, Number(ms) || 0));
+  });
 
   audio.pause();
   audio.loop = false;
@@ -65,47 +93,53 @@ export async function playHtmlShuttleScan({
   audio.mozPreservesPitch = false;
   audio.webkitPreservesPitch = false;
 
-  await waitForMediaReady(audio, 180);
-  if (!isCurrent()) return false;
+  try {
+    await waitForMediaReady(audio, 180);
+    if (!stillCurrent()) return false;
 
-  for (let index = 0; index < sliceCount; index += 1) {
-    if (!isCurrent()) break;
+    for (let index = 0; index < sliceCount; index += 1) {
+      if (!stillCurrent()) break;
 
-    const fraction = sliceCount === 1 ? 0 : index / (sliceCount - 1);
-    const scanPosition = forward
-      ? segmentStart + distance * fraction
-      : segmentEnd - distance * fraction;
-    const offset = forward
-      ? Math.min(Math.max(segmentStart, scanPosition), Math.max(segmentStart, segmentEnd - 0.04))
-      : Math.max(segmentStart, Math.min(segmentEnd, scanPosition) - sliceSeconds);
+      const fraction = sliceCount === 1 ? 0 : index / (sliceCount - 1);
+      const scanPosition = forward
+        ? segmentStart + distance * fraction
+        : segmentEnd - distance * fraction;
+      const offset = forward
+        ? Math.min(Math.max(segmentStart, scanPosition), Math.max(segmentStart, segmentEnd - 0.04))
+        : Math.max(segmentStart, Math.min(segmentEnd, scanPosition) - sliceSeconds);
 
-    try {
-      audio.pause();
-      audio.currentTime = Math.max(0, offset);
-      audio.playbackRate = SHUTTLE_SCAN_RATE;
-      audio.volume = previewVolume;
-      const playPromise = audio.play();
-      if (playPromise instanceof Promise) {
-        const started = await Promise.race([
-          playPromise.then(() => ({ ok: true }), (error) => ({ ok: false, error })),
-          wait(70).then(() => ({ pending: true }))
-        ]);
-        if (started?.ok === false) throw started.error;
-        if (started?.pending) {
-          void playPromise.catch((error) => logger.log("Shuttle scan preview play promise rejected after startup.", error));
+      try {
+        audio.pause();
+        audio.currentTime = Math.max(0, offset);
+        audio.playbackRate = SHUTTLE_SCAN_RATE;
+        audio.volume = previewVolume;
+        const playPromise = audio.play();
+        if (playPromise instanceof Promise) {
+          const started = await Promise.race([
+            playPromise.then(() => ({ ok: true }), (error) => ({ ok: false, error })),
+            waitAbortable(70).then(() => ({ pending: true }))
+          ]);
+          if (started?.ok === false) throw started.error;
+          if (started?.pending) {
+            void playPromise.catch((error) => logger.log("Shuttle scan preview play promise rejected after startup.", error));
+          }
         }
+        if (!stillCurrent()) break;
+        playedAny = true;
+      } catch (error) {
+        logger.log("Shuttle scan slice failed.", error);
+        break;
       }
-      playedAny = true;
-    } catch (error) {
-      logger.log("Shuttle scan slice failed.", error);
-      break;
+
+      await waitAbortable(sliceMs);
     }
 
-    await wait(sliceMs);
+    if (stillCurrent()) audio.pause();
+    return playedAny;
+  } finally {
+    cancelWake = null;
+    onCancelRegister?.(null);
   }
-
-  audio.pause();
-  return playedAny;
 }
 
 function waitForMediaReady(audio, timeoutMs = 180) {
